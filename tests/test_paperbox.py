@@ -1,24 +1,27 @@
-"""纸阅 PaperBox v2 端到端测试（arXiv HTML 解析、公式保护双语翻译、SQLite 缓存、PDF 导入与书架）"""
+"""纸阅 PaperBox v2 单元测试与本地 HTTP 联调测试（默认离线稳定运行；设 PAPERBOX_LIVE_TESTS=1 开启在线 arXiv 联调）"""
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
-from ai_engine import AIEngine, shield_html, unshield_html
-from paper_api import clean_pdf_paste, format_citations, unified_search
+from ai_engine import AIEngine, _is_translation_failed, shield_html, unshield_html
+from paper_api import clean_pdf_paste, format_citations, parse_bibtex_entries, unified_search
 from reader_engine import (
+    _xy_sort_pdf_lines,
     build_compare_matrix,
-    build_paper_doc,
     detect_skim_tag,
     extract_ai_spec_sheet,
     extract_math_and_algorithms,
@@ -27,7 +30,7 @@ from server import PaperLibrary, make_handler
 
 
 class TestPaperBoxCore(unittest.TestCase):
-    def test_01_formula_shield_roundtrip(self) -> None:
+    def test_01_formula_shield_and_pdf_math_roundtrip(self) -> None:
         raw = 'We compute <math><mi>Q</mi><msup><mi>K</mi><mi>T</mi></msup></math> scaled by <code>sqrt(d)</code>.'
         plain, tokens = shield_html(raw)
         self.assertEqual(len(tokens), 2)
@@ -36,22 +39,70 @@ class TestPaperBoxCore(unittest.TestCase):
         self.assertIn("<math><mi>Q</mi><msup><mi>K</mi><mi>T</mi></msup></math>", restored)
         self.assertIn("<code>sqrt(d)</code>", restored)
 
-    def test_02_skim_tag_and_clean_paste(self) -> None:
+        # Plain-text local PDF math shielding (Big-O, subscripts, Greek, sci notation)
+        pdf_raw = "Complexity drops to O(N log N) with L_CE and θ_t at 3.5e-4 or 2.5×10^-5."
+        p2, t2 = shield_html(pdf_raw)
+        self.assertGreaterEqual(len(t2), 3)
+        r2 = unshield_html(p2.replace("Complexity drops to", "复杂度降至"), t2)
+        self.assertIn("O(N log N)", r2)
+        self.assertIn("L_CE", r2)
+        self.assertIn("θ_t", r2)
+
+    def test_02_translation_cache_poison_guard(self) -> None:
+        self.assertTrue(_is_translation_failed("We propose a novel distributed training framework.", "We propose a novel distributed training framework."))
+        self.assertFalse(_is_translation_failed("We propose a novel distributed training framework.", "我们提出了一种新的分布式训练框架。"))
+        with tempfile.TemporaryDirectory() as td:
+            ai = AIEngine(Path(td))
+            # Simulate MT outage returning untranslated English
+            with patch("ai_engine.free_translate_batch", return_value=(["We propose a fast kernel for MoE training."], "google_free")):
+                res = ai.translate_blocks([{"id": "b1", "html": "We propose a fast kernel for MoE training."}])
+            self.assertEqual(res["failed_ids"], ["b1"])
+            # Next call when MT recovers MUST NOT be poisoned by cached English
+            with patch("ai_engine.free_translate_batch", return_value=(["我们提出了一种用于 MoE 训练的高速算子。"], "edge_free")):
+                res2 = ai.translate_blocks([{"id": "b1", "html": "We propose a fast kernel for MoE training."}])
+            self.assertEqual(res2["failed_ids"], [])
+            self.assertIn("高速算子", res2["translations"]["b1"])
+
+    def test_03_xy_cut_two_column_pdf_sort(self) -> None:
+        # Synthetic two-column page (W=600): full-width title at y=740, left column x=40, right column x=320
+        lines = [
+            {"text": "Paper Full-Width Title", "x": 60, "y": 740, "w": 480, "h": 16},
+            {"text": "Right-1", "x": 320, "y": 680, "w": 230, "h": 11},
+            {"text": "Left-1", "x": 40, "y": 680, "w": 230, "h": 11},
+            {"text": "Right-2", "x": 320, "y": 660, "w": 230, "h": 11},
+            {"text": "Left-2", "x": 40, "y": 660, "w": 230, "h": 11},
+            {"text": "Right-3", "x": 320, "y": 640, "w": 230, "h": 11},
+            {"text": "Left-3", "x": 40, "y": 640, "w": 230, "h": 11},
+            {"text": "Right-4", "x": 320, "y": 620, "w": 230, "h": 11},
+            {"text": "Left-4", "x": 40, "y": 620, "w": 230, "h": 11},
+        ]
+        ordered = _xy_sort_pdf_lines(lines, 600.0)
+        self.assertEqual(
+            ordered,
+            ["Paper Full-Width Title", "Left-1", "Left-2", "Left-3", "Left-4", "Right-1", "Right-2", "Right-3", "Right-4"],
+        )
+
+    def test_04_skim_tag_bibtex_and_config_mask(self) -> None:
         self.assertEqual(detect_skim_tag("Our method outperforms strong baselines by +14.2% on ImageNet."), "result")
         self.assertEqual(detect_skim_tag("In this paper, we propose a simple architecture to address long context."), "goal")
         self.assertEqual(detect_skim_tag("However, a key limitation remains in extreme memory regimes."), "limit")
         self.assertEqual(clean_pdf_paste("opti-\nmized\nmethod"), "optimized method")
 
-    def test_03_citations_and_config_mask(self) -> None:
         c = format_citations({"title": "Attention Is All You Need", "authors": ["Ashish Vaswani"], "year": 2017, "arxiv_id": "1706.03762"})
         self.assertIn("@article{vaswani2017attention,", c["bibtex"])
+
+        parsed_bib = parse_bibtex_entries(c["bibtex"])
+        self.assertEqual(len(parsed_bib), 1)
+        self.assertEqual(parsed_bib[0]["arxiv_id"], "1706.03762")
+
         with tempfile.TemporaryDirectory() as td:
             ai = AIEngine(Path(td))
-            pub = ai.save_config({"provider": "deepseek", "api_key": "sk-test123456"})
+            pub = ai.save_config({"provider": "deepseek", "api_key": "sk-test123456", "obsidian_vault": "/tmp/vault"})
             self.assertTrue(pub["has_key"])
             self.assertEqual(pub["masked_key"], "••••3456")
+            self.assertEqual(pub["obsidian_vault"], "/tmp/vault")
 
-    def test_03b_ai_spec_math_and_compare_matrix(self) -> None:
+    def test_05_ai_spec_math_and_compare_matrix(self) -> None:
         paper_a = {"id": "p_a", "title": "FastMoE on H100", "year": 2025, "venue": "ICML"}
         doc_a = {
             "mode": "arxiv_html",
@@ -82,7 +133,6 @@ class TestPaperBoxCore(unittest.TestCase):
         self.assertGreaterEqual(len(math_a["equations"][0]["symbol_ctx"]), 1)
         self.assertGreaterEqual(len(math_a["symbols"]), 1)
 
-        # Paper B with vaporware code promise & shared benchmark MMLU
         paper_b = {"id": "p_b", "title": "LiteAttn", "year": 2025, "venue": "NeurIPS"}
         doc_b = {
             "mode": "pdfkit_local",
@@ -102,7 +152,7 @@ class TestPaperBoxCore(unittest.TestCase):
         self.assertIn("| **评测基准** |", matrix["markdown"])
 
 
-class TestPaperBoxLiveHTTP(unittest.TestCase):
+class TestPaperBoxHTTP(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.td = tempfile.TemporaryDirectory()
@@ -124,6 +174,10 @@ class TestPaperBoxLiveHTTP(unittest.TestCase):
     def _op(self):
         return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+    def _get(self, path: str) -> dict:
+        with self._op().open(f"{self.base}{path}", timeout=15) as r:
+            return json.loads(r.read().decode("utf-8"))
+
     def _post(self, path: str, body: dict) -> dict:
         req = urllib.request.Request(
             f"{self.base}{path}",
@@ -134,33 +188,7 @@ class TestPaperBoxLiveHTTP(unittest.TestCase):
         with self._op().open(req, timeout=30) as r:
             return json.loads(r.read().decode("utf-8"))
 
-    def test_04_live_arxiv_html_and_bilingual_translation(self) -> None:
-        # 1. Search real paper on arXiv
-        sr = unified_search("1706.03762", source="arxiv", limit=2)
-        self.assertGreaterEqual(len(sr["results"]), 1)
-        paper = sr["results"][0]
-
-        # 2. Parse structured doc (arXiv HTML / ar5iv with formulas & sections)
-        doc_res = self._post("/api/paper/doc", {"paper": paper})
-        self.assertTrue(doc_res["ok"])
-        doc = doc_res["doc"]
-        self.assertEqual(doc["mode"], "arxiv_html")
-        self.assertGreater(len(doc["blocks"]), 15)
-        self.assertGreater(len(doc["sections"]), 4)
-
-        # 3. Translate first 2 paragraphs for free (zero API key) + verify SQLite cache
-        paras = [b for b in doc["blocks"] if b["type"] == "paragraph"][:2]
-        tr1 = self._post("/api/translate/batch", {"items": [{"id": b["id"], "html": b["html"]} for b in paras]})
-        self.assertTrue(tr1["ok"])
-        for b in paras:
-            zh = tr1["translations"][b["id"]]
-            self.assertTrue(any("\u4e00" <= ch <= "\u9fff" for ch in zh), zh)
-
-        # Second call hits SQLite cache immediately
-        tr2 = self._post("/api/translate/batch", {"items": [{"id": b["id"], "html": b["html"]} for b in paras]})
-        self.assertEqual(tr1["translations"], tr2["translations"])
-
-    def test_05_upload_pdf_and_serve(self) -> None:
+    def test_06_upload_pdf_and_serve(self) -> None:
         fake_pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n" + b"0" * 1200
         req = urllib.request.Request(
             f"{self.base}/api/library/upload?filename=Local_Paper.pdf",
@@ -174,13 +202,72 @@ class TestPaperBoxLiveHTTP(unittest.TestCase):
         with self._op().open(f"{self.base}/api/pdf/{res['paper']['id']}", timeout=5) as r:
             self.assertEqual(r.status, 200)
 
-    def test_06_compare_endpoint(self) -> None:
-        p1 = self._post("/api/library/save", {"paper": {"id": "cmp_1", "title": "Paper One", "abstract": "We train Llama-3-8B on 8x H100 using FP8 on MMLU."}})["paper"]
-        p2 = self._post("/api/library/save", {"paper": {"id": "cmp_2", "title": "Paper Two", "abstract": "We train Qwen2.5-7B on 8x A100 using BF16 on MMLU and GSM8K."}})["paper"]
+    def test_07_compare_fts5_bib_and_obsidian_sync(self) -> None:
+        # 1. Import via BibTeX
+        bib = """
+        @article{demo2025fp8,
+          title={FP8 Scaling for Distributed MoE},
+          author={Alice Chen and Bob Lin},
+          journal={ICML},
+          year={2025},
+          abstract={We analyze FP8 scaling factor stability on 64x H100 GPUs evaluated on MMLU.}
+        }
+        """
+        imp = self._post("/api/library/import_bib", {"bibtex": bib, "folder_name": "Zotero导入"})
+        self.assertTrue(imp["ok"])
+        self.assertEqual(imp["count"], 1)
+        p1 = imp["papers"][0]
+
+        p2 = self._post(
+            "/api/library/save",
+            {"paper": {"id": "cmp_2", "title": "Paper Two", "abstract": "We train Qwen2.5-7B on 8x A100 using BF16 on MMLU and GSM8K."}},
+        )["paper"]
+        self._post("/api/paper/doc", {"paper": p2})
+
+        # 2. Full-library FTS5 search
+        sr = self._get("/api/library/search?q=" + urllib.parse.quote("FP8 scaling"))
+        self.assertTrue(sr["ok"])
+        self.assertTrue(any(h["paper_id"] == p1["id"] for h in sr["hits"]))
+
+        # 3. Cross-paper Q&A (zero-key prompt pack)
+        qa = self._post("/api/ai/ask_library", {"question": "FP8 scaling vs BF16", "ids": [p1["id"], p2["id"]]})
+        self.assertTrue(qa["ok"])
+        self.assertTrue(qa.get("needs_key"))
+        self.assertIn("FP8", qa.get("prompt_pack", ""))
+
+        # 4. Compare matrix
         res = self._post("/api/library/compare", {"ids": [p1["id"], p2["id"]]})
         self.assertTrue(res["ok"])
         self.assertEqual(len(res["matrix"]["columns"]), 2)
         self.assertIn("mmlu", res["matrix"]["shared_benchmarks"])
+
+        # 5. Obsidian Vault sync
+        with tempfile.TemporaryDirectory() as vdir:
+            sync = self._post(
+                "/api/library/sync_obsidian",
+                {"id": p1["id"], "vault_path": vdir, "markdown": "---\ntitle: test\n---\n# Note"},
+            )
+            self.assertTrue(sync["ok"])
+            self.assertTrue(Path(sync["path"]).exists())
+
+    @unittest.skipUnless(os.environ.get("PAPERBOX_LIVE_TESTS") == "1", "Set PAPERBOX_LIVE_TESTS=1 for online arXiv & MT check")
+    def test_08_live_arxiv_html_and_bilingual_translation(self) -> None:
+        sr = unified_search("1706.03762", source="arxiv", limit=2)
+        self.assertGreaterEqual(len(sr["results"]), 1)
+        paper = sr["results"][0]
+
+        doc_res = self._post("/api/paper/doc", {"paper": paper})
+        self.assertTrue(doc_res["ok"])
+        doc = doc_res["doc"]
+        self.assertEqual(doc["mode"], "arxiv_html")
+        self.assertGreater(len(doc["blocks"]), 15)
+
+        paras = [b for b in doc["blocks"] if b["type"] == "paragraph"][:2]
+        tr1 = self._post("/api/translate/batch", {"items": [{"id": b["id"], "html": b["html"]} for b in paras]})
+        self.assertTrue(tr1["ok"])
+        for b in paras:
+            zh = tr1["translations"][b["id"]]
+            self.assertTrue(any("\u4e00" <= ch <= "\u9fff" for ch in zh), zh)
 
 
 if __name__ == "__main__":

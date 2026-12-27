@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import html as html_mod
 import json
+import os
 import re
 import subprocess
+import sys
 import threading
 import urllib.parse
 import urllib.request
@@ -13,6 +15,20 @@ from pathlib import Path
 from typing import Any
 
 _RENDER_LOCK = threading.Lock()
+
+
+def _use_pymupdf() -> bool:
+    """Use optional PyMuPDF (fitz) on Linux/Windows or when explicitly requested; macOS defaults to zero-dep PDFKit."""
+    pref = (os.environ.get("PAPERBOX_PDF_BACKEND") or "").lower()
+    if pref == "pdfkit" and sys.platform == "darwin":
+        return False
+    if pref == "pymupdf" or sys.platform != "darwin":
+        try:
+            import fitz  # type: ignore  # noqa: F401
+            return True
+        except Exception:
+            return False
+    return False
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
@@ -1080,7 +1096,23 @@ def _fetch_arxiv_html(arxiv_id: str) -> tuple[str, str] | None:
 
 
 def get_pdf_meta(pdf_path: Path) -> dict[str, Any]:
-    """Return page_count and page aspect ratio (height/width) via macOS native PDFKit."""
+    """Return page_count and page aspect ratio (height/width) via macOS native PDFKit or cross-platform PyMuPDF."""
+    if _use_pymupdf():
+        try:
+            import fitz  # type: ignore
+
+            with fitz.open(str(pdf_path)) as doc:
+                n = len(doc)
+                ratio = 1.294
+                if n > 0:
+                    r = doc[0].rect
+                    if r.width > 0 and r.height > 0:
+                        ratio = round(float(r.height / r.width), 3)
+                return {"page_count": n, "aspect_ratio": ratio}
+        except Exception:
+            return {"page_count": 0, "aspect_ratio": 1.294}
+    if sys.platform != "darwin":
+        return {"page_count": 0, "aspect_ratio": 1.294}
     jxa = r"""
     ObjC.import('Foundation'); ObjC.import('Quartz');
     function run(argv) {
@@ -1114,13 +1146,28 @@ def get_pdf_meta(pdf_path: Path) -> dict[str, Any]:
 
 
 def render_pdf_page_png(pdf_path: Path, page_num: int, out_png: Path, width: int = 1280) -> Path:
-    """Render 1-indexed PDF page to crisp PNG using macOS native PDFKit (cached)."""
+    """Render 1-indexed PDF page to crisp PNG via macOS PDFKit or cross-platform PyMuPDF (cached)."""
     out_png.parent.mkdir(parents=True, exist_ok=True)
     if out_png.exists() and out_png.stat().st_size > 1000:
         return out_png
     with _RENDER_LOCK:
         if out_png.exists() and out_png.stat().st_size > 1000:
             return out_png
+        tmp_png = out_png.with_suffix(".tmp.png")
+        if _use_pymupdf():
+            import fitz  # type: ignore
+
+            with fitz.open(str(pdf_path)) as doc:
+                if page_num < 1 or page_num > len(doc):
+                    raise RuntimeError("页码超出范围")
+                page = doc[page_num - 1]
+                zoom = max(1.0, width / max(1.0, float(page.rect.width)))
+                pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+                pix.save(str(tmp_png))
+            tmp_png.replace(out_png)
+            return out_png
+        if sys.platform != "darwin":
+            raise RuntimeError("非 macOS 环境请安装可选依赖：pip install pymupdf")
         jxa = r"""
         ObjC.import('Foundation'); ObjC.import('Quartz'); ObjC.import('AppKit');
         function run(argv) {
@@ -1137,7 +1184,6 @@ def render_pdf_page_png(pdf_path: Path, page_num: int, out_png: Path, width: int
           return "OK";
         }
         """
-        tmp_png = out_png.with_suffix(".tmp.png")
         proc = subprocess.run(
             ["osascript", "-l", "JavaScript", "-e", jxa, str(pdf_path), str(page_num), str(tmp_png), str(width)],
             capture_output=True,
@@ -1148,6 +1194,83 @@ def render_pdf_page_png(pdf_path: Path, page_num: int, out_png: Path, width: int
             raise RuntimeError(proc.stderr.strip() or "渲染 PDF 页面失败")
         tmp_png.replace(out_png)
         return out_png
+
+
+def _xy_sort_pdf_lines(lines: list[dict[str, Any]], page_w: float) -> list[str]:
+    """XY-Cut reading-order sorter: handles single-column and two-column academic PDFs cleanly."""
+    if not lines:
+        return []
+    valid = [ln for ln in lines if ln.get("text")]
+    if not valid:
+        return []
+    # Check if coordinates are usable
+    with_coords = [ln for ln in valid if float(ln.get("w") or 0) > 0 and page_w > 100]
+    if len(with_coords) < max(4, len(valid) * 0.5):
+        return [ln["text"] for ln in valid]
+
+    # Detect two-column layout: substantial lines strictly in left half AND strictly in right half
+    left_cnt = sum(1 for ln in with_coords if ln["x"] + ln["w"] <= page_w * 0.54 and ln["w"] < page_w * 0.48)
+    right_cnt = sum(1 for ln in with_coords if ln["x"] >= page_w * 0.46 and ln["w"] < page_w * 0.48)
+
+    if left_cnt < 4 or right_cnt < 4:
+        # Single column: sort top-to-bottom (PDF y descending), same-line left-to-right
+        ordered = sorted(valid, key=lambda ln: (-round(float(ln.get("y") or 0) / 4.0), float(ln.get("x") or 0)))
+        return [ln["text"] for ln in ordered]
+
+    # Two-column XY-Cut: split vertically by spanning elements (titles, abstracts, full-width captions)
+    def classify(ln: dict[str, Any]) -> str:
+        x0, x1, w = float(ln["x"]), float(ln["x"]) + float(ln["w"]), float(ln["w"])
+        if w > page_w * 0.52 or (x0 < page_w * 0.44 and x1 > page_w * 0.56):
+            return "span"
+        return "left" if (x0 + x1) * 0.5 < page_w * 0.50 else "right"
+
+    spans = sorted([ln for ln in valid if classify(ln) == "span"], key=lambda ln: -float(ln.get("y") or 0))
+    cols = [ln for ln in valid if classify(ln) != "span"]
+
+    # Partition vertical space into bands separated by spanning lines
+    out: list[str] = []
+    upper_y = 1e9
+    for sp in spans + [None]:
+        lower_y = float(sp["y"]) if sp is not None else -1e9
+        band = [ln for ln in cols if lower_y < float(ln.get("y") or 0) <= upper_y]
+        left_b = sorted([ln for ln in band if classify(ln) == "left"], key=lambda ln: (-round(float(ln["y"]) / 4.0), float(ln["x"])))
+        right_b = sorted([ln for ln in band if classify(ln) == "right"], key=lambda ln: (-round(float(ln["y"]) / 4.0), float(ln["x"])))
+        out.extend(ln["text"] for ln in left_b)
+        out.extend(ln["text"] for ln in right_b)
+        if sp is not None:
+            out.append(sp["text"])
+            upper_y = lower_y
+    return out
+
+
+def _extract_pdf_raw_pymupdf(pdf_path: Path, out_fig_dir: Path, max_pages: int = 80) -> dict[str, Any]:
+    """Cross-platform PyMuPDF extraction producing identical page JSON structure to PDFKit."""
+    import fitz  # type: ignore
+
+    pages_out = []
+    with fitz.open(str(pdf_path)) as doc:
+        total = len(doc)
+        pdf_title = str((doc.metadata or {}).get("title") or "").strip()
+        for p_idx in range(min(total, max_pages)):
+            page = doc[p_idx]
+            W, H = float(page.rect.width), float(page.rect.height)
+            # Extract lines with PDF bottom-left y coordinates for uniform XY-Cut sorting
+            line_infos = []
+            d = page.get_text("dict")
+            idx = 0
+            for blk in d.get("blocks", []):
+                if blk.get("type") != 0:
+                    continue
+                for ln in blk.get("lines", []):
+                    txt = "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip()
+                    if not txt:
+                        continue
+                    x0, y0_top, x1, y1_top = ln["bbox"]
+                    line_infos.append({"idx": idx, "text": txt, "x": x0, "y": H - y1_top, "w": x1 - x0, "h": y1_top - y0_top})
+                    idx += 1
+            ordered_texts = _xy_sort_pdf_lines(line_infos, W)
+            pages_out.append({"page": p_idx + 1, "clean_text": "\n".join(ordered_texts), "figs": []})
+    return {"page_count": total, "pdf_title": pdf_title, "pages": pages_out}
 
 
 def extract_pdf_with_pdfkit(pdf_path: Path, paper_id: str = "", fig_dir: Path | None = None, max_pages: int = 80) -> dict[str, Any]:
@@ -1352,8 +1475,8 @@ def extract_pdf_with_pdfkit(pdf_path: Path, paper_id: str = "", fig_dir: Path | 
           figs.push({cap_line_idx: li.idx, kind: isFig ? "fig" : "tab", num: num, file: fname, cap_prefix: li.text.slice(0, 48)});
         }
 
-        // 2. Filter out diagram/table internal text lines so body prose stays 100% clean!
-        var cleanLines = [];
+        // 2. Filter out diagram/table internal text lines so body prose stays 100% clean, preserving (x,y,w,h) for XY-Cut two-column sorting!
+        var cleanLineObjs = [];
         for (var i = 0; i < lineInfos.length; i++) {
           var o = lineInfos[i];
           var insideBox = false;
@@ -1367,36 +1490,45 @@ def extract_pdf_with_pdfkit(pdf_path: Path, paper_id: str = "", fig_dir: Path | 
               }
             }
           }
-          if (!insideBox) cleanLines.push(o.text);
+          if (!insideBox) cleanLineObjs.push(o);
         }
-        pagesOut.push({page: p + 1, clean_text: cleanLines.join("\n"), figs: figs});
+        pagesOut.push({page: p + 1, width: W, lines: cleanLineObjs, figs: figs});
       }
       return JSON.stringify({page_count: total, pdf_title: pdfTitle, pages: pagesOut});
     }
     """
-    proc = subprocess.run(
-        ["osascript", "-l", "JavaScript", "-e", jxa, str(pdf_path), str(out_fig_dir), str(max_pages)],
-        capture_output=True,
-        text=True,
-        timeout=90,
-    )
-    out_raw = (proc.stdout or "").strip()
-    if not out_raw:
-        raise RuntimeError(proc.stderr.strip() or "PDFKit 返回空内容")
-    data = json.loads(out_raw)
-    if data.get("error"):
-        raise RuntimeError(data["error"])
+    if _use_pymupdf():
+        data = _extract_pdf_raw_pymupdf(pdf_path, out_fig_dir, max_pages=max_pages)
+    elif sys.platform != "darwin":
+        raise RuntimeError("非 macOS 环境解析本地 PDF 请安装可选依赖：pip install pymupdf")
+    else:
+        proc = subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e", jxa, str(pdf_path), str(out_fig_dir), str(max_pages)],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        out_raw = (proc.stdout or "").strip()
+        if not out_raw:
+            raise RuntimeError(proc.stderr.strip() or "PDFKit 返回空内容")
+        data = json.loads(out_raw)
+        if data.get("error"):
+            raise RuntimeError(data["error"])
 
     sections: list[dict[str, Any]] = []
     blocks: list[dict[str, Any]] = []
     figures: list[dict[str, Any]] = []
+    references: dict[str, str] = {}
     cur_sec = "sec_p1"
     in_references = False
     end_sent_rx = re.compile(r"[.!?。！？:\"”\]]\s*$")
 
     for p_obj in data.get("pages", []):
         p_idx = int(p_obj["page"])
-        clean_txt = p_obj.get("clean_text") or ""
+        if "lines" in p_obj:
+            clean_txt = "\n".join(_xy_sort_pdf_lines(p_obj.get("lines") or [], float(p_obj.get("width") or 612)))
+        else:
+            clean_txt = p_obj.get("clean_text") or ""
         page_figs = list(p_obj.get("figs") or [])
 
         # Quiet unobtrusive page divider (skip before page 1 and skip inside collapsed references)
@@ -1483,6 +1615,9 @@ def extract_pdf_with_pdfkit(pdf_path: Path, paper_id: str = "", fig_dir: Path | 
             else:
                 # Classify References & Non-Body Metadata (authors, affiliations, emails, links)
                 if in_references or REF_ITEM_RE.match(p_text):
+                    rm = re.match(r"^\[(\d{1,4})\]\s*(.+)", p_text)
+                    if rm and rm.group(1) not in references:
+                        references[rm.group(1)] = _clean_ws(rm.group(2))[:420]
                     blocks.append(
                         {
                             "id": f"b{len(blocks) + 1}",
@@ -1589,7 +1724,7 @@ def extract_pdf_with_pdfkit(pdf_path: Path, paper_id: str = "", fig_dir: Path | 
         "sections": sections,
         "blocks": blocks,
         "figures": figures[:40],
-        "references": {},
+        "references": references,
     }
 
 
@@ -1690,54 +1825,95 @@ def _segment_pdf_page_lines(page_txt: str) -> list[dict[str, Any]]:
 
 
 def build_pdf_pages_doc(pdf_path: Path, paper_id: str, cache_dir: Path, max_pages: int = 100) -> dict[str, Any]:
-    """Extract exact per-page paragraphs + page image URLs so Left PDF Page i matches Right Translation Page i 100%."""
+    """Extract exact per-page paragraphs (XY-Cut two-column sorted + diagram-text filtered) so Left PDF Page i matches Right Translation Page i 100%."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     pid = re.sub(r"[^a-zA-Z0-9_.\-]+", "_", str(paper_id or "paper"))
     cache_file = cache_dir / f"pdfpages_{pid}.json"
     if cache_file.exists():
         try:
             cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            if cached.get("pages"):
+            if cached.get("pages") and cached.get("schema_v", 0) >= 2:
                 return cached
         except Exception:
             pass
 
-    jxa = r"""
-    ObjC.import('Foundation'); ObjC.import('Quartz');
-    function run(argv) {
-      var doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(argv[0]));
-      if (!doc || doc.isNil()) return JSON.stringify({error: "Cannot open PDF"});
-      var count = Number(doc.pageCount);
-      var limit = Math.min(count, parseInt(argv[1] || '100', 10));
-      var ratio = 1.294;
-      if (count > 0) {
-        var box = doc.pageAtIndex(0).boundsForBox($.kPDFDisplayBoxMediaBox);
-        if (box.size.width > 0 && box.size.height > 0) ratio = box.size.height / box.size.width;
-      }
-      var pages = [];
-      for (var i = 0; i < limit; i++) {
-        var txt = doc.pageAtIndex(i).string;
-        pages.push(txt && !txt.isNil() ? ObjC.unwrap(txt) : "");
-      }
-      return JSON.stringify({page_count: count, aspect_ratio: Math.round(ratio * 1000) / 1000, pages: pages});
-    }
-    """
-    proc = subprocess.run(
-        ["osascript", "-l", "JavaScript", "-e", jxa, str(pdf_path), str(max_pages)],
-        capture_output=True,
-        text=True,
-        timeout=35,
-    )
-    raw = (proc.stdout or "").strip()
-    if not raw:
-        raise RuntimeError(proc.stderr.strip() or "PDFKit 读取页面失败")
-    data = json.loads(raw)
-    if data.get("error"):
-        raise RuntimeError(data["error"])
+    meta = get_pdf_meta(pdf_path)
+    ratio = float(meta.get("aspect_ratio") or 1.294)
+    page_texts: list[str] = []
+
+    if _use_pymupdf():
+        raw_d = _extract_pdf_raw_pymupdf(pdf_path, cache_dir / "figs" / pid, max_pages=max_pages)
+        total_pages = int(raw_d.get("page_count") or len(raw_d.get("pages", [])))
+        page_texts = [p.get("clean_text") or "" for p in raw_d.get("pages", [])]
+    elif sys.platform != "darwin":
+        raise RuntimeError("非 macOS 环境请安装可选依赖：pip install pymupdf")
+    else:
+        # Reuse coordinate-aware PDFKit extraction so diagram-box noise is removed and two-column reading order is preserved!
+        jxa = r"""
+        ObjC.import('Foundation'); ObjC.import('Quartz');
+        function run(argv) {
+          var doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(argv[0]));
+          if (!doc || doc.isNil()) return JSON.stringify({error: "Cannot open PDF"});
+          var count = Number(doc.pageCount);
+          var limit = Math.min(count, parseInt(argv[1] || '100', 10));
+          var ratio = 1.294;
+          if (count > 0) {
+            var box0 = doc.pageAtIndex(0).boundsForBox($.kPDFDisplayBoxMediaBox);
+            if (box0.size.width > 0 && box0.size.height > 0) ratio = box0.size.height / box0.size.width;
+          }
+          var pages = [];
+          for (var p = 0; p < limit; p++) {
+            var page = doc.pageAtIndex(p);
+            var box = page.boundsForBox($.kPDFDisplayBoxMediaBox);
+            var W = box.size.width, H = box.size.height;
+            var txt = ObjC.unwrap(page.string) || "";
+            var rawLines = txt.split("\n");
+            var pos = 0, lineInfos = [];
+            for (var i = 0; i < rawLines.length; i++) {
+              var ln = rawLines[i], tln = ln.trim();
+              if (tln.length > 0) {
+                var sel = page.selectionForRange($.NSMakeRange(pos, ln.length));
+                if (sel && !sel.isNil()) {
+                  var r = sel.boundsForPage(page);
+                  lineInfos.push({text: tln, x: r.origin.x, y: r.origin.y, w: r.size.width, h: r.size.height});
+                } else {
+                  lineInfos.push({text: tln, x: 0, y: 0, w: 0, h: 0});
+                }
+              }
+              pos += ln.length + 1;
+            }
+            // Drop ultra-short floating diagram label fragments (e.g., axis ticks / isolated boxes) while keeping real prose/headings/captions
+            var filtered = [];
+            for (var i = 0; i < lineInfos.length; i++) {
+              var o = lineInfos[i];
+              if (o.w > 0 && o.w < 32 && o.text.length <= 5 && !/^(?:\[\d+\]|\d+\.?)$/.test(o.text)) continue;
+              filtered.push(o);
+            }
+            pages.push({width: W, lines: filtered});
+          }
+          return JSON.stringify({page_count: count, aspect_ratio: Math.round(ratio * 1000) / 1000, pages: pages});
+        }
+        """
+        proc = subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e", jxa, str(pdf_path), str(max_pages)],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            raise RuntimeError(proc.stderr.strip() or "PDFKit 读取页面失败")
+        data = json.loads(raw)
+        if data.get("error"):
+            raise RuntimeError(data["error"])
+        total_pages = int(data.get("page_count") or len(data.get("pages", [])))
+        ratio = float(data.get("aspect_ratio") or ratio)
+        for pg in data.get("pages", []):
+            page_texts.append("\n".join(_xy_sort_pdf_lines(pg.get("lines") or [], float(pg.get("width") or 612))))
 
     pages_out: list[dict[str, Any]] = []
     blk_seq = 0
-    for p_idx, page_txt in enumerate(data.get("pages", []), start=1):
+    for p_idx, page_txt in enumerate(page_texts, start=1):
         img_url = f"/api/pdf_page/{urllib.parse.quote(pid)}/{p_idx}.png"
         segs = _segment_pdf_page_lines(page_txt)
         paras: list[dict[str, Any]] = []
@@ -1771,8 +1947,9 @@ def build_pdf_pages_doc(pdf_path: Path, paper_id: str, cache_dir: Path, max_page
         )
 
     result = {
-        "page_count": int(data.get("page_count") or len(pages_out)),
-        "aspect_ratio": float(data.get("aspect_ratio") or 1.294),
+        "schema_v": 2,
+        "page_count": total_pages,
+        "aspect_ratio": ratio,
         "pages": pages_out,
     }
     tmp = cache_file.with_suffix(".tmp")
@@ -1789,7 +1966,7 @@ def build_paper_doc(paper: dict[str, Any], pdf_path: Path | None, cache_dir: Pat
     if cache_file.exists():
         try:
             cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            if cached.get("blocks") and cached.get("schema_v", 0) >= 6:
+            if cached.get("blocks") and cached.get("schema_v", 0) >= 7:
                 return cached
         except Exception:
             pass
@@ -1858,7 +2035,7 @@ def build_paper_doc(paper: dict[str, Any], pdf_path: Path | None, cache_dir: Pat
         if tag in highlights and len(highlights[tag]) < 3:
             highlights[tag].append({"block_id": b["id"], "text": b["text"][:260]})
     doc["skim_highlights"] = highlights
-    doc["schema_v"] = 6
+    doc["schema_v"] = 7
 
     # Cache rich parsed documents (skip caching abstract_only if pdf might arrive later)
     if doc["mode"] != "abstract_only":

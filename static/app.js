@@ -30,6 +30,12 @@
     compareMode: false,
     compareIds: [],
     intelSubTab: "spec",
+    askScope: "paper", // paper | library
+    radarPapers: [],
+    radarDay: "today",
+    ftsHits: [],
+    ftsQuery: "",
+    lineageLoadedFor: "",
     lastCompareMatrix: null,
     currentPaper: null,
     currentDoc: null,
@@ -127,6 +133,8 @@
     const abbrKeys = Object.keys(acronyms).filter((k) => k.length >= 2 && k.length <= 8);
     const abbrRx = abbrKeys.length ? new RegExp(`\\b(${abbrKeys.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`, "g") : null;
     const figRefRx = /((?:Fig\.|Figure|Table|Tab\.|图|表)\s*([A-Z]?\d+))/gi;
+    const citeNumRx = /\[(\d{1,3}(?:\s*[,–-]\s*\d{1,3})*)\]/g;
+    const refsMap = (state.currentDoc && state.currentDoc.references) || {};
     const numAnchorRx = /((?:\+|−|-)?\d+(?:\.\d+)?\s*(?:%|×|倍|pp|pts|ms|GB|GiB|MB|TFLOPs|K\b|M\b|B\b))/g;
     const pivotRx = /(然而|但是|不同于|相比之下|尽管如此|尽管|关键在于|核心在于|值得注意的是|相反|\bHowever\b|\bUnlike\b|\bWhereas\b|\bIn contrast\b|\bDespite\b)/g;
 
@@ -137,6 +145,13 @@
         const isTab = /table|tab\.|表/i.test(full);
         return `<span class="inline-fig-ref" data-fkind="${isTab ? "tab" : "fig"}" data-fnum="${num}">${full}</span>`;
       });
+      if (Object.keys(refsMap).length) {
+        seg = seg.replace(citeNumRx, (full, nums) => {
+          const first = nums.split(/[,–-]/)[0].trim();
+          if (!refsMap[first]) return full;
+          return `<span class="inline-cite-ref" data-cnum="${esc(first)}" title="点击预览参考文献 [${esc(first)}]">${full}</span>`;
+        });
+      }
       if (abbrRx) {
         seg = seg.replace(abbrRx, (m) => {
           const info = acronyms[m];
@@ -383,11 +398,46 @@
   function renderList() {
     const listEl = $("#paperList");
     let items = [];
+    let prefixHtml = "";
+
     if (state.mode === "search") {
       items = state.searchResults;
-      if (!items.length) return;
+      if (!items.length) {
+        if (state.radarPapers.length) {
+          items = state.radarPapers;
+          prefixHtml = `
+            <div class="radar-head">
+              <span class="radar-title">🔥 每日 AI 论文雷达 (HF Daily)</span>
+              <div class="radar-tabs">
+                <button class="radar-tab ${state.radarDay === "today" ? "active" : ""}" data-rday="today">今日</button>
+                <button class="radar-tab ${state.radarDay === "yesterday" ? "active" : ""}" data-rday="yesterday">昨日</button>
+              </div>
+            </div>`;
+        } else {
+          return;
+        }
+      }
     } else {
       const q = ($("#libSearchInput").value || "").toLowerCase().trim();
+      if (q && state.ftsHits.length && state.ftsQuery === q) {
+        prefixHtml = `
+          <div class="fts-box">
+            <div class="fts-head">
+              <span>⚡ 全书架全文命中（${state.ftsHits.length} 处）</span>
+              <span class="hint-line">点击直跳原文段落</span>
+            </div>
+            ${state.ftsHits
+              .slice(0, 8)
+              .map(
+                (h) => `
+              <div class="fts-hit" data-pid="${esc(h.paper_id)}" data-bid="${esc(h.block_id)}">
+                <div class="fts-hit-title">${esc(h.title || h.paper_id)}</div>
+                <div class="fts-hit-snip">${esc(h.snippet || "")}</div>
+              </div>`
+              )
+              .join("")}
+          </div>`;
+      }
       items = state.library.filter((p) => {
         if (state.activeFolderId === "NONE" && p.folder_id) return false;
         if (state.activeFolderId !== "ALL" && state.activeFolderId !== "NONE" && p.folder_id !== state.activeFolderId) return false;
@@ -399,8 +449,8 @@
         }
         return true;
       });
-      if (!items.length) {
-        listEl.innerHTML = `<div class="starter-box"><p class="starter-title">该分类下暂无论文</p><p class="starter-desc">去「找论文」下载几篇，或点击顶部「+ 导入」加载本地 PDF / 整个文件夹。</p></div>`;
+      if (!items.length && !prefixHtml) {
+        listEl.innerHTML = `<div class="starter-box"><p class="starter-title">该分类下暂无论文</p><p class="starter-desc">去「找论文」下载几篇，或点击顶部「+ 导入」加载本地 PDF / 整个文件夹 / .bib。</p></div>`;
         return;
       }
     }
@@ -410,7 +460,9 @@
       `<option value="">未分类</option>` +
       state.folders.map((f) => `<option value="${esc(f.id)}" ${f.id === (curFid || "") ? "selected" : ""}>${esc(f.name)}</option>`).join("");
 
-    listEl.innerHTML = items
+    listEl.innerHTML =
+      prefixHtml +
+      items
       .map((p, idx) => {
         const authors = (p.authors || []).slice(0, 2).join(", ") + ((p.authors || []).length > 2 ? " 等" : "");
         const active = state.currentPaper && state.currentPaper.id === p.id;
@@ -424,6 +476,7 @@
               : `<div class="pc-title">${esc(p.title)}</div>`
           }
           <div class="pc-meta">
+            ${p.upvotes ? `<span class="upvote-pill">▲ ${p.upvotes}</span>` : ""}
             ${p.year ? `<span>${p.year}</span>` : ""}
             ${authors ? `<span>${esc(authors)}</span>` : ""}
             ${p.citations != null ? `<span>引用 ${p.citations}</span>` : ""}
@@ -442,6 +495,20 @@
         </div>`;
       })
       .join("");
+
+    $$(".radar-tab", listEl).forEach((b) =>
+      b.addEventListener("click", () => loadDailyRadar(b.dataset.rday))
+    );
+    $$(".fts-hit", listEl).forEach((el) =>
+      el.addEventListener("click", async () => {
+        const target = state.library.find((x) => x.id === el.dataset.pid);
+        if (!target) return;
+        await openPaper(target);
+        if (el.dataset.bid && el.dataset.bid !== "__meta__") {
+          setTimeout(() => jumpToBlock(el.dataset.bid, false), 180);
+        }
+      })
+    );
 
     $$(".paper-card", listEl).forEach((card) => {
       const p = items[Number(card.dataset.idx)];
@@ -552,6 +619,15 @@
       link.href = p.url;
       link.classList.remove("hidden");
     } else link.classList.add("hidden");
+    const axLink = $("#readerAlphaxivLink");
+    if (axLink) {
+      if (p.arxiv_id) {
+        axLink.href = `https://www.alphaxiv.org/abs/${encodeURIComponent(p.arxiv_id)}`;
+        axLink.classList.remove("hidden");
+      } else {
+        axLink.classList.add("hidden");
+      }
+    }
 
     $$("#readModeSeg .vseg").forEach((b) => b.classList.toggle("active", b.dataset.rmode === state.readMode));
     $("#noteTagsInput").value = (p.tags || []).join(" ");
@@ -680,7 +756,21 @@
       specBox.innerHTML =
         rowsHtml +
         (artLinks ? `<div class="artifact-links" style="margin-top:8px">${artLinks}</div>` : "") +
+        `<div class="repo-health-row" id="repoHealthBox"></div>` +
         reproHtml;
+
+      // Lazy zero-key GitHub repo health check (Stars + README-only / empty repo detection)
+      if ((arts.github || []).length) {
+        loadRepoHealth(arts.github);
+      }
+
+      // Reset lineage view for new paper
+      if (state.lineageLoadedFor !== (state.currentPaper && state.currentPaper.id)) {
+        state.lineageLoadedFor = "";
+        const linBox = $("#lineageContainer");
+        if (linBox) linBox.innerHTML = `<div class="hint-line">正在准备引文脉络...</div>`;
+        if (state.intelSubTab === "lineage") loadCitationLineage();
+      }
 
       $$(".spec-chip[data-bid], .repro-row[data-bid]", specBox).forEach((el) => {
         if (!el.dataset.bid) return;
@@ -856,6 +946,135 @@
     copyGroundedPrompt(q);
   }
 
+  // ==================== GitHub 仓库体检 + OpenAlex 引文脉络 + 每日 AI 雷达 ====================
+  async function loadRepoHealth(urls) {
+    const box = $("#repoHealthBox");
+    if (!box || !urls.length) return;
+    try {
+      const res = await api("/api/paper/repo_health", { method: "POST", body: JSON.stringify({ urls }) });
+      const repos = (res.repos || []).filter((r) => r && r.ok);
+      if (!repos.length) return;
+      box.innerHTML = repos
+        .map((r) => {
+          const warnCls = r.empty_warning ? "warn" : "";
+          const badge = r.empty_warning
+            ? `<span class="repo-warn-badge">⚠ ${esc(r.warning_reason || "疑似空仓库")}</span>`
+            : `<span class="repo-meta">★ ${r.stars ?? 0} · ${esc(r.language || "Code")} · 更新 ${esc(r.pushed_at || "")}</span>`;
+          return `<div class="repo-card ${warnCls}"><a class="artifact-link" href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.full_name || "GitHub")} ↗</a>${badge}</div>`;
+        })
+        .join("");
+    } catch {
+      // ignore offline
+    }
+  }
+
+  async function loadCitationLineage(force = false) {
+    const p = state.currentPaper;
+    const box = $("#lineageContainer");
+    if (!p || !box) return;
+    if (!force && state.lineageLoadedFor === p.id) return;
+    box.innerHTML = `<div class="hint-line">正在从 OpenAlex 拉取「前置必读」与「后续跟进」...</div>`;
+    try {
+      const res = await api("/api/paper/lineage", { method: "POST", body: JSON.stringify({ id: p.id, paper: p, force }) });
+      if (!res.ok) throw new Error(res.error || "拉取失败");
+      state.lineageLoadedFor = p.id;
+      if (!res.found) {
+        box.innerHTML = `<div class="hint-line">OpenAlex 暂未收录这篇论文（可能是刚发布不久的预印本或本地私有文档）。</div>`;
+        return;
+      }
+      const allItems = [];
+      const renderGroup = (title, arr) => {
+        if (!arr || !arr.length) return "";
+        const cards = arr
+          .map((item) => {
+            const idx = allItems.push(item) - 1;
+            const au = (item.authors || []).slice(0, 2).join(", ");
+            return `
+            <div class="lineage-card">
+              <div class="lin-title">${esc(item.title)}</div>
+              <div class="lin-meta">
+                ${item.year ? `<span>${item.year}</span>` : ""}
+                ${item.citations != null ? `<span>引用 ${item.citations}</span>` : ""}
+                ${au ? `<span>${esc(au)}</span>` : ""}
+              </div>
+              <div class="lin-actions">
+                <button class="btn-text accent lin-open" data-lidx="${idx}">直接精读 →</button>
+                <button class="btn-text lin-save" data-lidx="${idx}">${item.in_library ? "已在书架" : "+ 收藏"}</button>
+              </div>
+            </div>`;
+          })
+          .join("");
+        return `<div class="spec-section-title"><span>${esc(title)}</span></div><div class="lineage-group">${cards}</div>`;
+      };
+      const html =
+        `<div class="hint-line" style="margin-bottom:6px">OpenAlex 总被引：<strong>${res.cited_by_count || 0}</strong> 次</div>` +
+        renderGroup("前置必读（本文高引参考文献）", res.prior) +
+        renderGroup("高引后续跟进（引用本文的代表作）", res.citing_top) +
+        renderGroup("最新跟进进展（按发表时间）", res.citing_recent);
+      box.innerHTML = html || `<div class="hint-line">暂无可用的引文关联记录。</div>`;
+
+      $$(".lin-open", box).forEach((b) =>
+        b.addEventListener("click", () => openPaper(allItems[Number(b.dataset.lidx)]))
+      );
+      $$(".lin-save", box).forEach((b) =>
+        b.addEventListener("click", async () => {
+          const item = allItems[Number(b.dataset.lidx)];
+          const r = await api("/api/library/save", { method: "POST", body: JSON.stringify({ paper: item }) });
+          if (r.ok) {
+            item.in_library = true;
+            b.textContent = "已在书架";
+            await loadLibrary();
+            toast("✓ 已收进书架");
+          }
+        })
+      );
+    } catch (e) {
+      box.innerHTML = `<div class="hint-line">拉取引文脉络失败：${esc(e.message)}</div>`;
+    }
+  }
+
+  async function loadDailyRadar(day = "today") {
+    state.radarDay = day;
+    let dateStr = "";
+    if (day === "yesterday") {
+      const d = new Date(Date.now() - 86400 * 1000);
+      dateStr = d.toISOString().slice(0, 10);
+    }
+    try {
+      const res = await api(`/api/radar/daily${dateStr ? `?date=${dateStr}` : ""}`);
+      if (res.ok && (res.papers || []).length) {
+        state.radarPapers = res.papers;
+        if (state.mode === "search" && !state.searchResults.length) renderList();
+      }
+    } catch {
+      // keep starter box offline
+    }
+  }
+
+  function showCitationPopover(refNum, refText, x, y) {
+    const pop = $("#quickPopover");
+    $("#popTitle").textContent = `参考文献 [${refNum}] · 原地预览`;
+    $("#popBody").innerHTML = `
+      <div style="font-size:12.5px;margin-bottom:8px;line-height:1.55">${esc(refText)}</div>
+      <div style="display:flex;gap:8px">
+        <button class="btn-secondary tiny" id="popFindRefBtn">检索并打开此论文 ↗</button>
+      </div>`;
+    pop.classList.remove("hidden");
+    pop.style.left = `${Math.min(window.innerWidth - 400, Math.max(12, x - 40))}px`;
+    pop.style.top = `${Math.min(window.innerHeight - 280, Math.max(60, y + 14))}px`;
+    const fbtn = $("#popFindRefBtn");
+    if (fbtn) {
+      fbtn.addEventListener("click", () => {
+        pop.classList.add("hidden");
+        // Extract quoted title or longest clause for accurate search
+        const qm = refText.match(/[“"]([^”"]{12,140})[”"]/) || refText.match(/\.\s+([A-Z][^.,]{15,120})/);
+        const q = (qm ? qm[1] : refText).slice(0, 110);
+        switchMode("search");
+        runSearch(q);
+      });
+    }
+  }
+
   // ==================== 多篇论文横向对比（2–4 篇） ====================
   function setCompareMode(on) {
     state.compareMode = on;
@@ -996,8 +1215,48 @@
             <tbody>${rowsHtml}</tbody>
           </table>
         </div>
+        <form class="compare-qa-bar" id="compareQaForm">
+          <input type="text" id="compareQaInput" class="mini-input" placeholder="针对这 ${cols.length} 篇论文直接跨篇提问（如：它们在显存/精度上的权衡有什么区别？）..." autocomplete="off" />
+          <button type="submit" class="btn-primary tiny">跨篇问答</button>
+        </form>
         <div class="compare-ai-box hidden" id="compareAiBox"></div>
       </div>`;
+
+    $("#compareQaForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const q = ($("#compareQaInput").value || "").trim();
+      if (!q) return;
+      const box = $("#compareAiBox");
+      box.classList.remove("hidden");
+      box.innerHTML = `<div class="hint-line">正在从这 ${cols.length} 篇论文的全文 FTS5 索引中检索证据并综合回答...</div>`;
+      try {
+        const res = await api("/api/ai/ask_library", {
+          method: "POST",
+          body: JSON.stringify({ question: q, ids: cols.map((c) => c.id) }),
+        });
+        if (res.needs_key && res.prompt_pack) {
+          copyText(res.prompt_pack, "未配 AI Key，已复制带多论文检索证据的提问包");
+          box.innerHTML = `<div class="hint-line">未配置 AI Key：已将 FTS5 召回的 ${((res.hits || []).length)} 条跨论文原文片段与问题打包复制到剪贴板，直接粘贴给任意 AI 即可。</div>`;
+          return;
+        }
+        const htmlAns = esc(res.answer || "").replace(
+          /\[§([^:\]]+):([^\]]+)\]/g,
+          `<span class="sec-jump cross-jump" data-pid="$1" data-bid="$2">§$2</span>`
+        );
+        box.innerHTML = `<p>${htmlAns.replace(/\n/g, "<br/>")}</p>`;
+        $$(".cross-jump", box).forEach((s) =>
+          s.addEventListener("click", async () => {
+            const target = state.library.find((x) => x.id === s.dataset.pid);
+            if (target) {
+              await openPaper(target);
+              if (s.dataset.bid && s.dataset.bid !== "__meta__") setTimeout(() => jumpToBlock(s.dataset.bid, false), 180);
+            }
+          })
+        );
+      } catch (err) {
+        box.innerHTML = `<div class="hint-line">出错了：${esc(err.message)}</div>`;
+      }
+    });
 
     $$(".cmp-paper-link", stage).forEach((btn) =>
       btn.addEventListener("click", () => {
@@ -1282,7 +1541,7 @@
         const refKey = href.slice(1);
         const refText = doc.references && doc.references[refKey];
         if (refText) {
-          showPopover("参考文献预览", refText, e.clientX, e.clientY);
+          showCitationPopover(refKey, refText, e.clientX, e.clientY);
         } else {
           const targetFig = (doc.blocks || []).find((b) => b.dom_id === refKey || b.id === refKey);
           if (targetFig) jumpToBlock(targetFig.id);
@@ -1421,8 +1680,11 @@
       <div class="triage-sheet anchors-on">
         <!-- ① 纸面体检 -->
         <section class="triage-card">
-          <div class="triage-step">① 0:00–0:20 · 5C 纸面体检（决定值不值得花时间）</div>
-          <div class="article-title-zh" id="tr_title" style="font-size:22px">${esc(p.title)}</div>
+          <div class="triage-top-bar">
+            <div class="triage-step" style="margin-bottom:0">① 0:00–0:20 · 5C 纸面体检（决定值不值得花时间）</div>
+            <button class="btn-ghost tiny" id="triageSpeakBtn" title="使用浏览器原生语音朗读 3 分钟中文要点（免 Key）">🔊 朗读要点</button>
+          </div>
+          <div class="article-title-zh" id="tr_title" style="font-size:22px;margin-top:8px">${esc(p.title)}</div>
           <div class="article-title-en" style="margin-bottom:8px">${esc(p.title)}</div>
           <div class="vitals-row">
             <span class="vital-badge ok">${esc(tr.category || "学术论文")}</span>
@@ -1573,6 +1835,36 @@
     $("#triageLaterBtn").addEventListener("click", () => save5c("todo", "待精读", false));
     $("#triageDeepBtn").addEventListener("click", () => save5c("reading", "精读", true));
 
+    // Zero-key 3-minute audio narration via browser Web Speech API
+    const spkBtn = $("#triageSpeakBtn");
+    if (spkBtn) {
+      spkBtn.addEventListener("click", () => {
+        if (!("speechSynthesis" in window)) return toast("当前浏览器不支持原生语音朗读");
+        if (window.speechSynthesis.speaking) {
+          window.speechSynthesis.cancel();
+          spkBtn.textContent = "🔊 朗读要点";
+          return;
+        }
+        const getTxt = (sel) => {
+          const el = $(sel, stage);
+          return el ? el.textContent.replace(/\s+/g, " ").trim() : "";
+        };
+        const pieces = [
+          `论文标题：${getTxt("#tr_title")}`,
+          `摘要：${getTxt("#tr_abs")}`,
+          ...$$(".triage-item .ti-zh", stage).slice(0, 6).map((el) => el.textContent.replace(/\s+/g, " ").trim()),
+        ].filter(Boolean);
+        const utter = new SpeechSynthesisUtterance(pieces.join("。"));
+        utter.lang = "zh-CN";
+        utter.rate = 1.08;
+        utter.onend = () => { spkBtn.textContent = "🔊 朗读要点"; };
+        utter.onerror = () => { spkBtn.textContent = "🔊 朗读要点"; };
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(utter);
+        spkBtn.textContent = "⏹ 停止朗读";
+      });
+    }
+
     // Batch-translate all Triage snippets in chunks of 8 (cached in SQLite, fast!)
     for (let i = 0; i < transItems.length; i += 8) {
       const chunk = transItems.slice(i, i + 8);
@@ -1689,17 +1981,37 @@
     setTimeout(() => el.classList.remove("flash"), 1200);
   }
 
-  // ==================== 导出 Markdown 笔记 ====================
-  function exportNotesMarkdown() {
+  // ==================== 导出 Markdown 笔记 / 同步 Obsidian（含 YAML 与原文深链） ====================
+  function buildPaperMarkdown() {
     const p = state.currentPaper;
-    if (!p) return;
+    if (!p) return "";
+    const sp = (state.currentDoc && state.currentDoc.ai_spec) || {};
+    const repro = sp.repro_audit || {};
+    const arts = sp.artifacts || {};
+    const baseLink = `${window.location.origin}/#paper=${encodeURIComponent(p.id)}`;
+    const yamlTags = (p.tags || []).map((t) => `"${String(t).replace(/"/g, "")}"`).join(", ");
+    const frontmatter = [
+      "---",
+      `title: "${String(p.title || "").replace(/"/g, "'")}"`,
+      `year: ${p.year || ""}`,
+      `venue: "${String(p.venue || p.source || "").replace(/"/g, "'")}"`,
+      `tags: [${yamlTags}]`,
+      repro.total ? `repro_score: "${repro.passed}/${repro.total}"` : "",
+      (arts.github || []).length ? `code_url: "${arts.github[0]}"` : "",
+      `paperbox_link: "${baseLink}"`,
+      "---",
+      "",
+    ].filter((x) => x !== "");
+
     const parts = [
+      ...frontmatter,
       `# ${p.title}`,
       "",
       `- **年份**：${p.year || "未知"}`,
       `- **来源**：${p.venue || p.source || ""}`,
       p.authors && p.authors.length ? `- **作者**：${p.authors.join(", ")}` : "",
       p.url ? `- **原文链接**：${p.url}` : "",
+      `- **纸阅深链**：[在纸阅中打开原文](${baseLink})`,
       p.tags && p.tags.length ? `- **标签**：${p.tags.map((t) => "#" + t).join(" ")}` : "",
       "",
     ];
@@ -1708,22 +2020,32 @@
     } else if (p.abstract) {
       parts.push("## 摘要", "", p.abstract, "");
     }
-    const sp = (state.currentDoc && state.currentDoc.ai_spec) || {};
     const specLines = [];
     if ((sp.base_models || []).length) specLines.push(`- **基础模型**：${sp.base_models.map((x) => x.val).join(" · ")}`);
     if ((sp.hardware || []).length) specLines.push(`- **硬件集群**：${sp.hardware.map((x) => x.val).join(" · ")}`);
     if ((sp.parallelism_stack || []).length) specLines.push(`- **并行/推理栈**：${sp.parallelism_stack.map((x) => x.val).join(" · ")}`);
     if ((sp.precision || []).length) specLines.push(`- **数值精度**：${sp.precision.map((x) => x.val).join(" · ")}`);
     if ((sp.benchmarks || []).length) specLines.push(`- **评测基准**：${sp.benchmarks.map((x) => x.val).join(" · ")}`);
-    if (sp.repro_audit && sp.repro_audit.total) specLines.push(`- **复现体检**：${sp.repro_audit.passed}/${sp.repro_audit.total} 项通过`);
+    if (repro.total) specLines.push(`- **复现体检**：${repro.passed}/${repro.total} 项通过`);
     if (specLines.length) {
       parts.push("## AI 实验配置与复现体检", "", ...specLines, "");
     }
-    parts.push("## 阅读笔记与摘录", "", $("#noteTextarea").value.trim() || "（暂无笔记）", "");
+    // Turn [§b12] excerpt markers into clickable PaperBox deep links for Obsidian!
+    const rawNotes = ($("#noteTextarea").value || "").trim().replace(
+      /\[§(b\d+)\]/g,
+      (_m, bid) => `[§${bid}](${baseLink}&block=${bid})`
+    );
+    parts.push("## 阅读笔记与摘录", "", rawNotes || "（暂无笔记）", "");
     if (p.citations_fmt && p.citations_fmt.bibtex) {
       parts.push("## BibTeX 引用", "", "```bibtex", p.citations_fmt.bibtex, "```", "");
     }
-    const blob = new Blob([parts.filter((x) => x !== null).join("\n")], { type: "text/markdown;charset=utf-8" });
+    return parts.filter((x) => x !== null).join("\n");
+  }
+
+  function exportNotesMarkdown() {
+    const p = state.currentPaper;
+    if (!p) return;
+    const blob = new Blob([buildPaperMarkdown()], { type: "text/markdown;charset=utf-8" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     const safeName = (p.title || "paper").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 60);
@@ -1731,6 +2053,21 @@
     a.click();
     URL.revokeObjectURL(a.href);
     toast("✓ 已导出 Markdown 笔记");
+  }
+
+  async function syncToObsidian() {
+    const p = state.currentPaper;
+    if (!p) return;
+    if (!state.aiConfig || !state.aiConfig.obsidian_vault) {
+      openAiModal();
+      return toast("请先填写本地 Obsidian Vault 路径");
+    }
+    const res = await api("/api/library/sync_obsidian", {
+      method: "POST",
+      body: JSON.stringify({ id: p.id, markdown: buildPaperMarkdown() }),
+    });
+    if (res.ok) toast(`✓ 已同步到 Obsidian：${res.path}`);
+    else toast(res.error || "同步失败");
   }
 
   function applyFontSize() {
@@ -1998,12 +2335,28 @@
     if (!items.length) return;
 
     try {
-      const res = await api("/api/translate/batch", { method: "POST", body: JSON.stringify({ items }) });
+      const res = await api("/api/translate/batch", {
+        method: "POST",
+        body: JSON.stringify({
+          items,
+          paper_id: state.currentPaper ? state.currentPaper.id : "",
+          paper_title: state.currentPaper ? state.currentPaper.title : "",
+          glossary: (state.currentDoc && state.currentDoc.acronyms) || {},
+        }),
+      });
       const tr = res.translations || {};
+      const failedSet = new Set(res.failed_ids || []);
       for (const [bid, zhHtml] of Object.entries(tr)) {
-        state.translations[bid] = zhHtml;
         state.translatingSet.delete(bid);
         const el = $(`#zh-${bid}`);
+        if (failedSet.has(bid)) {
+          if (el) {
+            el.classList.remove("pending");
+            el.innerHTML = `${esc(zhHtml)}<button type="button" class="retry-trans-btn" data-rbid="${esc(bid)}">翻译暂限流 · 点此重试</button>`;
+          }
+          continue;
+        }
+        state.translations[bid] = zhHtml;
         if (el) {
           el.classList.remove("pending");
           el.innerHTML = enrichReadingHtml(zhHtml);
@@ -2108,21 +2461,65 @@
 
   async function askPaperQuestion(q) {
     const question = q.trim();
-    if (!question || !state.currentPaper) return;
+    if (!question) return;
+    if (state.askScope === "paper" && !state.currentPaper) return;
     openDrawer("ask");
-    if (!state.aiConfig || !state.aiConfig.has_key) {
-      openAiModal();
-      return toast("先填个 AI Key，或点下方一键复制带全文提问包");
-    }
 
     const feed = $("#chatFeed");
     const empty = $(".chat-empty", feed);
     if (empty) empty.remove();
 
-    feed.insertAdjacentHTML("beforeend", `<div class="chat-msg user">${esc(question)}</div>`);
+    const scopeLabel = state.askScope === "library" ? "【全书架】" : "";
+    feed.insertAdjacentHTML("beforeend", `<div class="chat-msg user">${scopeLabel}${esc(question)}</div>`);
     const thinkingId = `think-${Date.now()}`;
-    feed.insertAdjacentHTML("beforeend", `<div class="chat-msg ai" id="${thinkingId}">正在结合论文全文分析...</div>`);
+    feed.insertAdjacentHTML(
+      "beforeend",
+      `<div class="chat-msg ai" id="${thinkingId}">${state.askScope === "library" ? "正在检索全书架多篇论文证据并综合分析..." : "正在结合论文全文分析..."}</div>`
+    );
     feed.scrollTop = feed.scrollHeight;
+
+    if (state.askScope === "library") {
+      try {
+        const res = await api("/api/ai/ask_library", {
+          method: "POST",
+          body: JSON.stringify({ question, history: state.chatHistory }),
+        });
+        const box = $(`#${thinkingId}`);
+        if (res.needs_key && res.prompt_pack) {
+          copyText(res.prompt_pack, "未配 AI Key，已复制全书架检索提问包");
+          box.textContent = `未配置 AI Key：已通过本地 FTS5 检索到 ${(res.hits || []).length} 条相关原文片段并复制到剪贴板，直接粘贴给任意 AI 即可。`;
+          return;
+        }
+        if (!res.ok) throw new Error(res.error || "全书架问答失败");
+        state.chatHistory.push({ role: "user", content: question }, { role: "assistant", content: res.answer });
+        const htmlAns = esc(res.answer).replace(
+          /\[§([^:\]]+):([^\]]+)\]/g,
+          `<span class="sec-jump cross-jump" data-pid="$1" data-bid="$2">§$2</span>`
+        );
+        box.innerHTML = htmlAns;
+        $$(".cross-jump", box).forEach((s) =>
+          s.addEventListener("click", async () => {
+            const target = state.library.find((x) => x.id === s.dataset.pid);
+            if (target) {
+              await openPaper(target);
+              if (s.dataset.bid && s.dataset.bid !== "__meta__") setTimeout(() => jumpToBlock(s.dataset.bid, false), 180);
+            }
+          })
+        );
+        feed.scrollTop = feed.scrollHeight;
+      } catch (e) {
+        const box = $(`#${thinkingId}`);
+        if (box) box.textContent = `出错了：${e.message}`;
+      }
+      return;
+    }
+
+    if (!state.aiConfig || !state.aiConfig.has_key) {
+      const box = $(`#${thinkingId}`);
+      if (box) box.remove();
+      openAiModal();
+      return toast("先填个 AI Key，或点下方一键复制带全文提问包");
+    }
 
     try {
       const res = await api("/api/ai/ask", {
@@ -2279,6 +2676,7 @@
     $("#cfgModel").value = cfg.model || "";
     $("#cfgApiKey").value = cfg.masked_key || "";
     $("#cfgUseLlmTrans").checked = !!cfg.use_llm_translate;
+    if ($("#cfgObsidianVault")) $("#cfgObsidianVault").value = cfg.obsidian_vault || "";
     $("#llmPresetRow").innerHTML = Object.entries(cfg.presets || {})
       .map(([k, v]) => `<button type="button" class="chip preset-btn" data-p="${k}">${esc(v.label)}</button>`)
       .join("");
@@ -2309,7 +2707,27 @@
       })
     );
     $$(".chip").forEach((c) => c.addEventListener("click", () => runSearch(c.dataset.q)));
-    $("#libSearchInput").addEventListener("input", renderList);
+    let ftsTimer = null;
+    $("#libSearchInput").addEventListener("input", () => {
+      renderList();
+      const q = ($("#libSearchInput").value || "").trim().toLowerCase();
+      clearTimeout(ftsTimer);
+      if (q.length < 2) {
+        state.ftsHits = [];
+        state.ftsQuery = "";
+        return;
+      }
+      ftsTimer = setTimeout(async () => {
+        try {
+          const res = await api(`/api/library/search?q=${encodeURIComponent(q)}`);
+          state.ftsQuery = q;
+          state.ftsHits = res.hits || [];
+          if (state.mode === "library") renderList();
+        } catch {
+          // ignore
+        }
+      }, 220);
+    });
     $$("#libStatusPills .pill[data-st]").forEach((b) =>
       b.addEventListener("click", () => {
         state.libStatusFilter = b.dataset.st;
@@ -2365,6 +2783,29 @@
     $("#importFolderBtn").addEventListener("click", () => {
       $("#importMenu").classList.add("hidden");
       $("#folderUploadInput").click();
+    });
+    $("#importBibBtn").addEventListener("click", () => {
+      $("#importMenu").classList.add("hidden");
+      $("#bibUploadInput").click();
+    });
+    $("#bibUploadInput").addEventListener("change", async (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = "";
+      if (!f) return;
+      const text = await f.text();
+      const folderName = f.name.replace(/\.(bib|txt)$/i, "");
+      const res = await api("/api/library/import_bib", {
+        method: "POST",
+        body: JSON.stringify({ bibtex: text, folder_name: folderName }),
+      });
+      if (res.ok) {
+        if (res.folder_id) state.activeFolderId = res.folder_id;
+        await loadLibrary();
+        switchMode("library");
+        toast(`✓ 已导入 ${res.count} 篇 BibTeX 文献到「${folderName}」`);
+      } else {
+        toast(res.error || "BibTeX 导入失败");
+      }
     });
     $("#pdfUploadInput").addEventListener("change", (e) => {
       if (e.target.files && e.target.files.length) importPdfBatch(e.target.files);
@@ -2525,8 +2966,25 @@
     $("#findPrevBtn").addEventListener("click", () => stepFind(-1));
     $("#findCloseBtn").addEventListener("click", () => $("#findBar").classList.add("hidden"));
     $("#exportMdBtn").addEventListener("click", exportNotesMarkdown);
+    $("#syncObsidianBtn").addEventListener("click", syncToObsidian);
 
     $("#readerStage").addEventListener("click", (e) => {
+      const retryBtn = e.target.closest(".retry-trans-btn");
+      if (retryBtn) {
+        e.stopPropagation();
+        const rbid = retryBtn.dataset.rbid;
+        retryBtn.textContent = "重试中...";
+        queueTranslate([rbid], true);
+        return;
+      }
+      const cref = e.target.closest(".inline-cite-ref");
+      if (cref) {
+        e.stopPropagation();
+        const num = cref.dataset.cnum;
+        const refText = (state.currentDoc && state.currentDoc.references && state.currentDoc.references[num]) || "";
+        if (refText) showCitationPopover(num, refText, e.clientX, e.clientY);
+        return;
+      }
       const moreBtn = e.target.closest(".topic-more-pill");
       if (moreBtn) {
         e.stopPropagation();
@@ -2675,8 +3133,18 @@
         $$(".intel-stab").forEach((x) => x.classList.toggle("active", x === b));
         $("#intelSpecView").classList.toggle("active", b.dataset.itab === "spec");
         $("#intelMathView").classList.toggle("active", b.dataset.itab === "math");
+        $("#intelLineageView").classList.toggle("active", b.dataset.itab === "lineage");
+        if (b.dataset.itab === "lineage") loadCitationLineage();
       })
     );
+    $("#askScopeBtn").addEventListener("click", () => {
+      state.askScope = state.askScope === "paper" ? "library" : "paper";
+      const btn = $("#askScopeBtn");
+      btn.textContent = state.askScope === "library" ? "全书架" : "本篇";
+      btn.classList.toggle("all-scope", state.askScope === "library");
+      $("#chatInput").placeholder =
+        state.askScope === "library" ? "跨全书架提问（FTS5 检索所有论文）..." : "问这篇论文任何细节...";
+    });
     $("#runAiAuditBtn").addEventListener("click", () => runAiAudit(false));
     $("#copyAuditPromptBtn").addEventListener("click", copyAuditPrompt);
     $$(".ask-chip").forEach((c) => c.addEventListener("click", () => askPaperQuestion(c.dataset.q)));
@@ -2775,7 +3243,7 @@
       if (!e.target.closest("#aaPopover") && !e.target.closest("#aaBtn")) $("#aaPopover").classList.add("hidden");
       if (!e.target.closest("#moreMenu") && !e.target.closest("#moreMenuBtn")) $("#moreMenu").classList.add("hidden");
       if (!e.target.closest("#importMenu") && !e.target.closest("#importMenuBtn")) $("#importMenu").classList.add("hidden");
-      if (!e.target.closest("#quickPopover") && !e.target.closest("a.ltx_ref") && !e.target.closest(".inline-fig-ref") && !e.target.closest("abbr.term-abbr") && !e.target.closest("#selToolbar")) {
+      if (!e.target.closest("#quickPopover") && !e.target.closest("a.ltx_ref") && !e.target.closest(".inline-cite-ref") && !e.target.closest(".inline-fig-ref") && !e.target.closest("abbr.term-abbr") && !e.target.closest("#selToolbar")) {
         $("#quickPopover").classList.add("hidden");
       }
     });
@@ -2795,6 +3263,7 @@
           model: $("#cfgModel").value.trim(),
           api_key: $("#cfgApiKey").value.trim(),
           use_llm_translate: $("#cfgUseLlmTrans").checked,
+          obsidian_vault: ($("#cfgObsidianVault") ? $("#cfgObsidianVault").value.trim() : ""),
         }),
       });
       if (res.ok) {
@@ -2814,6 +3283,19 @@
     });
   }
 
+  async function handleDeepLinkHash() {
+    const hash = (window.location.hash || "").replace(/^#/, "");
+    if (!hash.includes("paper=")) return;
+    const params = new URLSearchParams(hash);
+    const pid = params.get("paper");
+    const bid = params.get("block");
+    if (!pid) return;
+    const target = state.library.find((x) => x.id === pid);
+    if (!target) return;
+    await openPaper(target);
+    if (bid) setTimeout(() => jumpToBlock(bid, false), 200);
+  }
+
   async function init() {
     applyTheme();
     applyTypography();
@@ -2821,6 +3303,9 @@
     $("#toggleAnchorsBtn").classList.toggle("active-btn", state.anchorsOn);
     bindEvents();
     await Promise.all([loadConfig(), loadLibrary()]);
+    loadDailyRadar("today");
+    window.addEventListener("hashchange", handleDeepLinkHash);
+    await handleDeepLinkHash();
     $("#searchInput").focus();
   }
 

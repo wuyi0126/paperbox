@@ -34,10 +34,23 @@ from paper_api import (
     _make_paper_id,
     clean_pdf_paste,
     download_pdf,
+    fetch_citation_lineage,
+    fetch_daily_papers,
     format_citations,
+    inspect_github_repo,
+    parse_bibtex_entries,
     unified_search,
 )
 from reader_engine import build_compare_matrix, build_paper_doc, build_pdf_pages_doc, get_pdf_meta, render_pdf_page_png
+
+
+def _reveal_in_file_manager(path: Path) -> None:
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", str(path)])
+    elif sys.platform.startswith("win"):
+        subprocess.Popen(["explorer", "/select,", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path.parent)])
 
 
 def _safe_id(raw: str) -> str:
@@ -354,6 +367,38 @@ def make_handler(lib: PaperLibrary, ai: AIEngine, doc_dir: Path = DOC_DIR):
                 self._send_json({"papers": lib.list_papers(), "folders": lib.list_folders()})
                 return
 
+            if path == "/api/radar/daily":
+                date_s = qs.get("date", [""])[0].strip()
+                ckey = f"hf_daily:{date_s or 'today'}"
+                cached = ai.kv_get(ckey)
+                if cached is None:
+                    try:
+                        cached = fetch_daily_papers(date_str=date_s, limit=20)
+                        if cached:
+                            ai.kv_set(ckey, cached, ttl_seconds=3600)
+                    except Exception as exc:
+                        self._send_json({"ok": False, "papers": [], "error": str(exc)}, 502)
+                        return
+                saved_ids = {p["id"]: p for p in lib.list_papers()}
+                enriched = []
+                for item in cached:
+                    it = dict(item)
+                    sid = _safe_id(it["id"])
+                    it["in_library"] = sid in saved_ids
+                    it["local_pdf"] = bool(saved_ids[sid]["local_pdf"]) if sid in saved_ids else False
+                    enriched.append(it)
+                self._send_json({"ok": True, "papers": enriched})
+                return
+
+            if path == "/api/library/search":
+                q = qs.get("q", [""])[0].strip()
+                if not q:
+                    self._send_json({"ok": True, "hits": []})
+                    return
+                hits = ai.search_library_fts(q, limit=28)
+                self._send_json({"ok": True, "hits": hits})
+                return
+
             if path.startswith("/api/pdf/meta/"):
                 pid = _safe_id(unquote(path[len("/api/pdf/meta/"):]).strip("/"))
                 pdf_file = lib.pdf_path(pid)
@@ -504,12 +549,110 @@ def make_handler(lib: PaperLibrary, ai: AIEngine, doc_dir: Path = DOC_DIR):
                 if not updated:
                     self._send_json({"error": "论文不在书架中"}, 404)
                     return
+                # Refresh metadata/notes in FTS5 index if cached doc exists
+                df = doc_dir / f"{_safe_id(updated['id'])}.json"
+                if df.exists():
+                    try:
+                        ai.index_paper_doc(updated, json.loads(df.read_text(encoding="utf-8")))
+                    except Exception:
+                        pass
+                else:
+                    ai.index_paper_doc(updated, {})
                 self._send_json({"ok": True, "paper": updated})
                 return
 
             if path == "/api/library/delete":
-                ok = lib.delete(str(body.get("id", "")), remove_pdf=True)
+                pid_del = str(body.get("id", ""))
+                ok = lib.delete(pid_del, remove_pdf=True)
+                if ok:
+                    ai.delete_paper_index(_safe_id(pid_del))
                 self._send_json({"ok": ok})
+                return
+
+            if path == "/api/library/import_bib":
+                bib_text = str(body.get("bibtex") or "")
+                folder_id = str(body.get("folder_id") or "")
+                folder_name = str(body.get("folder_name") or "").strip()
+                if folder_name and not folder_id:
+                    try:
+                        folder_id = lib.create_folder(folder_name)["id"]
+                    except Exception:
+                        pass
+                entries = parse_bibtex_entries(bib_text)
+                if not entries:
+                    self._send_json({"ok": False, "error": "未解析到有效的 BibTeX 条目"}, 400)
+                    return
+                imported = []
+                for ent in entries[:200]:
+                    if folder_id:
+                        ent["folder_id"] = folder_id
+                    saved = lib.upsert(ent)
+                    ai.index_paper_doc(saved, {})
+                    imported.append(saved)
+                self._send_json({"ok": True, "count": len(imported), "folder_id": folder_id, "papers": imported})
+                return
+
+            if path == "/api/library/sync_obsidian":
+                pid = str(body.get("id") or "")
+                paper = lib.get(pid)
+                if not paper:
+                    self._send_json({"ok": False, "error": "找不到论文"}, 404)
+                    return
+                vault_dir_s = str(body.get("vault_path") or ai.get_config().get("obsidian_vault") or "").strip()
+                if not vault_dir_s:
+                    self._send_json({"ok": False, "error": "请先在右上角「AI / 同步设置」中填写本地 Obsidian Vault 路径"}, 400)
+                    return
+                vault_dir = Path(vault_dir_s).expanduser().resolve()
+                if not vault_dir.exists() or not vault_dir.is_dir():
+                    self._send_json({"ok": False, "error": f"Obsidian 目录不存在：{vault_dir}"}, 400)
+                    return
+                out_dir = vault_dir / "PaperBox"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                safe_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", paper.get("title") or pid).strip()[:80] or pid
+                md_path = out_dir / f"{safe_name}.md"
+                md_content = str(body.get("markdown") or "")
+                if not md_content:
+                    self._send_json({"ok": False, "error": "Markdown 内容为空"}, 400)
+                    return
+                tmp_md = md_path.with_suffix(".tmp")
+                tmp_md.write_text(md_content, encoding="utf-8")
+                tmp_md.replace(md_path)
+                self._send_json({"ok": True, "path": str(md_path)})
+                return
+
+            if path == "/api/paper/lineage":
+                paper = body.get("paper") or lib.get(str(body.get("id") or ""))
+                if not paper:
+                    self._send_json({"ok": False, "error": "缺少论文信息"}, 400)
+                    return
+                ckey = f"lineage:{_safe_id(paper.get('id') or paper.get('title', ''))}"
+                cached = ai.kv_get(ckey)
+                if cached is None or body.get("force"):
+                    try:
+                        cached = fetch_citation_lineage(paper)
+                        ai.kv_set(ckey, cached, ttl_seconds=86400)
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, 502)
+                        return
+                saved_ids = {p["id"] for p in lib.list_papers()}
+                for group in ("prior", "citing_top", "citing_recent"):
+                    for item in cached.get(group) or []:
+                        item["in_library"] = _safe_id(item["id"]) in saved_ids
+                self._send_json({"ok": True, **cached})
+                return
+
+            if path == "/api/paper/repo_health":
+                urls = body.get("urls") or []
+                results = []
+                for u in urls[:4]:
+                    ckey = f"gh_repo:{u}"
+                    info = ai.kv_get(ckey)
+                    if info is None:
+                        info = inspect_github_repo(str(u))
+                        if info.get("ok"):
+                            ai.kv_set(ckey, info, ttl_seconds=86400)
+                    results.append(info)
+                self._send_json({"ok": True, "repos": results})
                 return
 
             if path == "/api/folders/create":
@@ -595,11 +738,16 @@ def make_handler(lib: PaperLibrary, ai: AIEngine, doc_dir: Path = DOC_DIR):
                     patch_meta["title"] = doc["detected_title"]
                 if patch_meta:
                     lib.patch(saved["id"], patch_meta)
+                fresh_paper = lib.get(saved["id"]) or saved
+                try:
+                    ai.index_paper_doc(fresh_paper, doc)
+                except Exception:
+                    pass
                 cached_brief = ai.get_cached_brief(saved["id"])
                 self._send_json(
                     {
                         "ok": True,
-                        "paper": lib.get(saved["id"]),
+                        "paper": fresh_paper,
                         "doc": doc,
                         "ai_brief": cached_brief,
                     }
@@ -609,7 +757,22 @@ def make_handler(lib: PaperLibrary, ai: AIEngine, doc_dir: Path = DOC_DIR):
             if path == "/api/translate/batch":
                 items = body.get("items") or []
                 prefer_llm = body.get("prefer_llm")
-                res = ai.translate_blocks(items[:16], prefer_llm=prefer_llm)
+                glossary = body.get("glossary")
+                paper_id = str(body.get("paper_id") or "")
+                paper_title = str(body.get("paper_title") or "")
+                force = bool(body.get("force"))
+                res = ai.translate_blocks(
+                    items[:16],
+                    prefer_llm=prefer_llm,
+                    glossary=glossary,
+                    paper_title=paper_title,
+                    force=force,
+                )
+                if paper_id and res.get("translations"):
+                    try:
+                        ai.index_paper_translations(paper_id, paper_title, res["translations"])
+                    except Exception:
+                        pass
                 self._send_json({"ok": True, **res})
                 return
 
@@ -724,6 +887,19 @@ def make_handler(lib: PaperLibrary, ai: AIEngine, doc_dir: Path = DOC_DIR):
                     self._send_json({"ok": False, "error": str(exc)}, 400)
                 return
 
+            if path == "/api/ai/ask_library":
+                question = str(body.get("question") or "").strip()
+                ids = body.get("ids") or None
+                if not question:
+                    self._send_json({"ok": False, "error": "请输入问题"}, 400)
+                    return
+                try:
+                    res = ai.ask_library(question, lib.list_papers(), paper_ids=ids, history=body.get("history") or [])
+                    self._send_json(res)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
+                return
+
             if path == "/api/text/clean":
                 self._send_json({"cleaned": clean_pdf_paste(str(body.get("text", "")))})
                 return
@@ -734,7 +910,7 @@ def make_handler(lib: PaperLibrary, ai: AIEngine, doc_dir: Path = DOC_DIR):
                 if not pdf_file.exists():
                     self._send_json({"error": "本地尚无缓存 PDF"}, 404)
                     return
-                subprocess.Popen(["open", "-R", str(pdf_file)])
+                _reveal_in_file_manager(pdf_file)
                 self._send_json({"ok": True})
                 return
 
@@ -743,11 +919,33 @@ def make_handler(lib: PaperLibrary, ai: AIEngine, doc_dir: Path = DOC_DIR):
     return PaperHandler
 
 
-def run_server(host: str = "127.0.0.1", port: int = 4830) -> None:
+def _warmup_fts_index(lib: PaperLibrary, ai: AIEngine, doc_dir: Path) -> None:
+    """Background warm-up so existing bookshelf papers are immediately searchable via FTS5."""
+    try:
+        for p in lib.list_papers():
+            df = doc_dir / f"{_safe_id(p['id'])}.json"
+            doc = {}
+            if df.exists():
+                try:
+                    doc = json.loads(df.read_text(encoding="utf-8"))
+                except Exception:
+                    doc = {}
+            ai.index_paper_doc(p, doc)
+    except Exception:
+        pass
+
+
+def run_server(host: str = "127.0.0.1", port: int = 4830, open_browser: bool = False) -> None:
     lib = PaperLibrary(DB_FILE, PDF_DIR)
     ai = AIEngine(LIB_DIR)
+    threading.Thread(target=_warmup_fts_index, args=(lib, ai, DOC_DIR), daemon=True).start()
     server = ThreadingHTTPServer((host, port), make_handler(lib, ai, DOC_DIR))
-    print(f"纸阅 PaperBox v2 running at http://{host}:{port}", flush=True)
+    url = f"http://{host}:{port}"
+    print(f"纸阅 PaperBox v2 running at {url}", flush=True)
+    if open_browser:
+        import webbrowser
+
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -756,9 +954,14 @@ def run_server(host: str = "127.0.0.1", port: int = 4830) -> None:
         server.server_close()
 
 
-if __name__ == "__main__":
+def main() -> None:
     ap = argparse.ArgumentParser(description="纸阅 PaperBox v2 Server")
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=4830)
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PAPERBOX_PORT", "4830")))
+    ap.add_argument("--open", action="store_true", help="启动后自动打开默认浏览器")
     args = ap.parse_args()
-    run_server(args.host, args.port)
+    run_server(args.host, args.port, open_browser=args.open)
+
+
+if __name__ == "__main__":
+    main()

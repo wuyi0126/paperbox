@@ -34,9 +34,10 @@
       </form>
 
       <div class="top-right">
-        <button class="btn-secondary" id="importMenuBtn" title="导入本地 PDF 或整个文件夹">+ 导入 ▾</button>
+        <button class="btn-secondary" id="importMenuBtn" title="导入本地 PDF、文件夹或 BibTeX">+ 导入 ▾</button>
         <input type="file" id="pdfUploadInput" accept="application/pdf" multiple hidden />
         <input type="file" id="folderUploadInput" webkitdirectory directory multiple hidden />
+        <input type="file" id="bibUploadInput" accept=".bib,.txt" hidden />
         <button class="btn-ghost" id="aaBtn" title="护眼主题、字号、首句速览、数据标亮与聚光灯">Aa</button>
         <button class="btn-ghost" id="aiSettingsBtn" title="可选配置 DeepSeek / Kimi / OpenAI / Ollama">
           <span class="ai-dot" id="aiDot"></span><span id="aiBtnLabel">AI</span>
@@ -171,6 +172,7 @@
                 <div class="chat-empty">直接点上方快捷问题，或输入任何关于这篇论文的问题。AI 回答会带 <code>[§段落号]</code>，点一下直接跳回原文定位。</div>
               </div>
               <form class="chat-form" id="chatForm">
+                <button type="button" class="btn-ghost tiny" id="askScopeBtn" title="切换问答范围：当前论文 / 全书架多论文检索">本篇</button>
                 <input type="text" id="chatInput" class="mini-input" placeholder="问这篇论文任何细节..." autocomplete="off" />
                 <button type="submit" class="btn-primary tiny" id="chatSendBtn">提问</button>
               </form>
@@ -184,6 +186,7 @@
               <div class="intel-subtabs">
                 <button class="intel-stab active" data-itab="spec">实验体检</button>
                 <button class="intel-stab" data-itab="math">公式 · 算法 <span class="badge" id="mathCountBadge">0</span></button>
+                <button class="intel-stab" data-itab="lineage">引文脉络</button>
               </div>
 
               <div class="intel-view active" id="intelSpecView">
@@ -202,6 +205,12 @@
                   <div class="hint-line">打开任意论文后，自动索引核心公式、算法伪代码与符号定义。</div>
                 </div>
               </div>
+
+              <div class="intel-view" id="intelLineageView">
+                <div id="lineageContainer">
+                  <div class="hint-line">点击此处通过 OpenAlex 自动拉取「前置必读」与「后续最新跟进论文」（免 Key）。</div>
+                </div>
+              </div>
             </div>
 
             <!-- Tab 2: 笔记与引用 -->
@@ -211,6 +220,7 @@
                   <span>阅读笔记</span>
                   <div style="display:flex;align-items:center;gap:8px">
                     <span class="save-hint" id="noteSaveHint">自动保存</span>
+                    <button class="btn-text accent" id="syncObsidianBtn" title="一键同步到本地 Obsidian Vault（带 YAML 头与原文深链）">同步 Obsidian</button>
                     <button class="btn-text accent" id="exportMdBtn" title="导出为 Markdown（适配 Obsidian / Notion）">导出 .md</button>
                   </div>
                 </div>
@@ -296,6 +306,10 @@
           <input type="checkbox" id="cfgUseLlmTrans" />
           <span>翻译论文正文时优先使用 AI 学术精翻（不勾选则用免费极速翻译）</span>
         </label>
+        <div class="form-field">
+          <label>Obsidian Vault 本地路径（可选，一键同步带原文深链的笔记）</label>
+          <input type="text" id="cfgObsidianVault" class="mini-input" placeholder="/Users/你的用户名/Documents/ObsidianVault" />
+        </div>
 
         <div class="modal-actions">
           <button class="btn-ghost" id="clearAiKeyBtn">清空 Key</button>
@@ -353,9 +367,10 @@
     </div>
 
     <!-- 导入菜单浮窗 -->
-    <div class="more-menu hidden" id="importMenu" style="top:54px;right:96px;width:240px">
+    <div class="more-menu hidden" id="importMenu" style="top:54px;right:96px;width:255px">
       <button class="more-item" id="importFilesBtn">导入单个或多个 PDF</button>
       <button class="more-item" id="importFolderBtn">导入整个文件夹（自动建分类）</button>
+      <button class="more-item" id="importBibBtn">导入 BibTeX (.bib，支持 Zotero)</button>
     </div>
 
     <!-- 更多菜单浮窗（收纳低频操作，保持主界面清爽） -->
@@ -377,6 +392,7 @@
       <button class="more-item" id="switchEnBtn">切换为「仅看英文原文」</button>
       <button class="more-item" id="switchPdfBtn">切换为「原版 PDF」</button>
       <button class="more-item hidden" id="readerFinderBtn">在 Finder 打开缓存位置</button>
+      <a class="more-item hidden" id="readerAlphaxivLink" target="_blank" rel="noopener">查看 alphaXiv 社区讨论 ↗</a>
       <a class="more-item hidden" id="readerUrlLink" target="_blank" rel="noopener">打开论文原网页 ↗</a>
     </div>
 

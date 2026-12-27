@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paperbox-reader"
+version = "2.1.0"
+description = "纸阅 PaperBox — Zero-dependency local AI paper bilingual reader, 3-minute triage, AI spec/repro audit, math-to-PyTorch, and multi-paper comparison workbench"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+authors = [{ name = "wuyi0126" }]
+keywords = ["arxiv", "pdf", "paper-reader", "bilingual", "ai-research", "academic", "obsidian", "bibtex"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+]
+dependencies = []
+
+[project.optional-dependencies]
+pdf = ["pymupdf>=1.24.0"]
+
+[project.scripts]
+paperbox = "server:main"
+
+[project.urls]
+Homepage = "https://github.com/wuyi0126/paperbox"
+Repository = "https://github.com/wuyi0126/paperbox"
+Issues = "https://github.com/wuyi0126/paperbox/issues"
+
+[tool.setuptools]
+py-modules = ["server", "paper_api", "reader_engine", "ai_engine"]
+
+[tool.setuptools.package-data]
+"*" = ["static/*"]
