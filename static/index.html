@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>纸阅 — 找论文 · 双语精读 · AI 伴读</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app" id="appRoot">
+    <!-- 顶部栏 -->
+    <header class="topbar">
+      <div class="top-left">
+        <button class="btn-ghost tiny" id="topCollapseBtn" title="收起/展开左侧书架列表 (⌘B / [)">⇤</button>
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-title">纸阅</span>
+        </div>
+        <div class="mode-tabs">
+          <button class="mode-tab active" data-mode="search">找论文</button>
+          <button class="mode-tab" data-mode="library">书架 <span class="badge" id="libCount">0</span></button>
+        </div>
+      </div>
+
+      <form class="search-form" id="searchForm">
+        <input
+          type="text"
+          id="searchInput"
+          class="search-input"
+          placeholder="搜关键词、论文标题，或粘贴 arXiv 编号..."
+          autocomplete="off"
+        />
+        <button type="submit" class="btn-primary" id="searchBtn">搜索</button>
+      </form>
+
+      <div class="top-right">
+        <button class="btn-secondary" id="importMenuBtn" title="导入本地 PDF 或整个文件夹">+ 导入 ▾</button>
+        <input type="file" id="pdfUploadInput" accept="application/pdf" multiple hidden />
+        <input type="file" id="folderUploadInput" webkitdirectory directory multiple hidden />
+        <button class="btn-ghost" id="aaBtn" title="护眼主题、字号、首句速览、数据标亮与聚光灯">Aa</button>
+        <button class="btn-ghost" id="aiSettingsBtn" title="可选配置 DeepSeek / Kimi / OpenAI / Ollama">
+          <span class="ai-dot" id="aiDot"></span><span id="aiBtnLabel">AI</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 主体布局 -->
+    <div class="main">
+      <!-- 左侧：搜论文 / 书架（支持折叠让阅读更宽敞） -->
+      <aside class="sidebar" id="leftSidebar">
+        <div class="filter-bar" id="searchFilters">
+          <select id="filterSource" class="mini-select">
+            <option value="all">全部来源</option>
+            <option value="arxiv">仅 arXiv（支持双语精读）</option>
+            <option value="openalex">OpenAlex（含引用数）</option>
+          </select>
+          <select id="filterSort" class="mini-select">
+            <option value="relevance">按相关度</option>
+            <option value="date">按最新</option>
+            <option value="citations">按高引</option>
+          </select>
+          <select id="filterYears" class="mini-select">
+            <option value="">全部年份</option>
+            <option value="1">近 1 年</option>
+            <option value="3">近 3 年</option>
+            <option value="5">近 5 年</option>
+          </select>
+        </div>
+
+        <div class="filter-bar hidden" id="libFilters">
+          <input type="text" id="libSearchInput" class="mini-input" placeholder="搜书架里的标题、标签或笔记..." />
+          <div class="folder-strip" id="folderStrip"></div>
+          <div class="status-pills" id="libStatusPills">
+            <button class="pill active" data-st="all">全部</button>
+            <button class="pill" data-st="todo">待看</button>
+            <button class="pill" data-st="reading">在读</button>
+            <button class="pill" data-st="done">已读</button>
+            <button class="pill" data-st="starred">★ 收藏</button>
+            <button class="pill compare-toggle" id="toggleCompareModeBtn" title="勾选 2–4 篇论文横向对比">⇄ 对比</button>
+          </div>
+        </div>
+
+        <div class="paper-list" id="paperList">
+          <div class="starter-box">
+            <p class="starter-title">搜论文 · 秒转中文 · 双语精读</p>
+            <p class="starter-desc">免 API Key 即刻支持 arXiv/本地 PDF 双语对照翻译（保留公式）、速读高亮和引用跳转。</p>
+            <div class="starter-chips">
+              <button class="chip" data-q="1706.03762">Attention Is All You Need</button>
+              <button class="chip" data-q="2501.12948">DeepSeek-R1</button>
+              <button class="chip" data-q="FlashAttention">FlashAttention</button>
+              <button class="chip" data-q="World Model LLM">World Model</button>
+              <button class="chip" data-q="Mixture of Experts LLM">Mixture of Experts</button>
+              <button class="chip" data-q="LLM Agent Memory">Agent Memory</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="compare-bar hidden" id="compareBar">
+          <span class="cmp-count" id="compareCountLabel">已选 0/4 篇</span>
+          <div class="cmp-btns">
+            <button class="btn-primary tiny" id="runCompareBtn" disabled>开始对比</button>
+            <button class="btn-ghost tiny" id="cancelCompareBtn">取消</button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- 右侧：沉浸式辅助阅读区 -->
+      <section class="reader-area">
+        <!-- 极简阅读控制条 -->
+        <div class="reader-bar hidden" id="readerBar">
+          <div class="reader-bar-left">
+            <div class="view-seg" id="readModeSeg">
+              <button class="vseg" data-rmode="triage" title="3分钟抓清论文骨架、图表与结论 (快捷键 T)">3分钟速读</button>
+              <button class="vseg active" data-rmode="quiet" title="流畅中文主轨，点 EN 或按 E 看英文原句">静默双语</button>
+              <button class="vseg" data-rmode="bilingual" title="中主英辅上下对照">双语对照</button>
+              <button class="vseg" data-rmode="split" title="左原版 PDF，右同页中文">左图右译</button>
+            </div>
+            <span class="read-eta" id="readEtaLabel"></span>
+          </div>
+
+          <div class="reader-bar-right">
+            <button class="btn-ghost tiny" id="toggleTocBtn" title="章节目录">目录</button>
+            <button class="btn-ghost tiny" id="inPaperFindBtn" title="文内中英文查找 (⌘F)">查找</button>
+            <button class="btn-ghost tiny" id="readerStarBtn" title="收藏 / 取消收藏">☆</button>
+            <button class="btn-secondary tiny" id="toggleDrawerBtn">伴读 · 笔记</button>
+            <button class="btn-ghost tiny" id="moreMenuBtn" title="更多视图与操作">⋯</button>
+          </div>
+        </div>
+
+        <!-- 阅读进度细条 -->
+        <div class="read-progress-track hidden" id="readProgressTrack">
+          <div class="read-progress-fill" id="readProgressFill"></div>
+        </div>
+
+        <!-- 主阅读容器：可选目录 + 正文/PDF + 可选伴读抽屉 -->
+        <div class="reader-body">
+          <!-- 章节目录轨 -->
+          <aside class="toc-rail hidden" id="tocRail">
+            <div class="toc-head">章节目录</div>
+            <div class="toc-list" id="tocList"></div>
+          </aside>
+
+          <!-- 阅读画布 -->
+          <div class="reader-stage" id="readerStage">
+            <div class="welcome-stage">
+              <div class="welcome-icon">纸阅</div>
+              <h3>搜到论文，直接双语精读</h3>
+              <p>打开任意 arXiv 论文或拖入本地 PDF，自动保留公式逐段翻译成中文；滚动即译、本地缓存、一键速读高亮、划词秒译与 AI 伴读问答。</p>
+              <p class="hint-line">无需配置任何 Key 即可使用免费双语对照；填入 DeepSeek / Kimi / OpenAI / Ollama 即可解锁 AI 深度精读卡片与全文问答。</p>
+            </div>
+          </div>
+
+          <!-- 右侧伴读与笔记抽屉 -->
+          <aside class="notes-drawer hidden" id="notesDrawer">
+            <div class="drawer-tabs">
+              <button class="dtab active" data-dtab="ask">AI 伴读</button>
+              <button class="dtab" data-dtab="intel">体检 · 公式</button>
+              <button class="dtab" data-dtab="notes">笔记 · 引用</button>
+              <button class="dtab" data-dtab="figs">图表 · 工具</button>
+            </div>
+
+            <!-- Tab 1: AI 伴读问答 -->
+            <div class="drawer-pane active" id="dpane-ask">
+              <div class="ask-presets">
+                <button class="ask-chip" data-q="剥离工程包装后，这篇论文相对于前人最核心的增量创新（True Delta）是什么？用大白话讲清楚。">核心 Delta（vs 前人）</button>
+                <button class="ask-chip" data-q="请把这篇论文最核心的方法和关键公式拆解成变量/张量 shape 含义，并给出 5–12 行等价 PyTorch 伪代码。">公式 → PyTorch 伪代码</button>
+                <button class="ask-chip" data-q="请像顶会审稿人一样核查：本文实验基线是否公平、算力/数据/参数口径是否一致、有没有消融缺失或潜在局限？">基线公平与防忽悠</button>
+                <button class="ask-chip" data-q="复现这篇论文需要什么硬件、精度/并行栈和训练配方？在什么场景下有效，什么情况下收益会下降？">复现成本与适用硬件</button>
+              </div>
+              <div class="chat-feed" id="chatFeed">
+                <div class="chat-empty">直接点上方快捷问题，或输入任何关于这篇论文的问题。AI 回答会带 <code>[§段落号]</code>，点一下直接跳回原文定位。</div>
+              </div>
+              <form class="chat-form" id="chatForm">
+                <input type="text" id="chatInput" class="mini-input" placeholder="问这篇论文任何细节..." autocomplete="off" />
+                <button type="submit" class="btn-primary tiny" id="chatSendBtn">提问</button>
+              </form>
+              <div class="ask-footer">
+                <button class="btn-text accent" id="copyFullPromptBtn">没配 Key？一键复制「带全文的提问包」</button>
+              </div>
+            </div>
+
+            <!-- Tab 2: 实验体检 · 公式与算法（免 Key 自动提取） -->
+            <div class="drawer-pane" id="dpane-intel">
+              <div class="intel-subtabs">
+                <button class="intel-stab active" data-itab="spec">实验体检</button>
+                <button class="intel-stab" data-itab="math">公式 · 算法 <span class="badge" id="mathCountBadge">0</span></button>
+              </div>
+
+              <div class="intel-view active" id="intelSpecView">
+                <div id="aiSpecContainer">
+                  <div class="hint-line">打开任意论文后，自动提取基础模型、硬件集群、并行栈、训练配方与 6 项复现体检。</div>
+                </div>
+                <div class="intel-audit-bar">
+                  <button class="btn-secondary tiny" id="runAiAuditBtn">✨ AI 审稿防忽悠体检</button>
+                  <button class="btn-ghost tiny" id="copyAuditPromptBtn">复制体检提问包</button>
+                </div>
+                <div class="audit-result hidden" id="aiAuditResult"></div>
+              </div>
+
+              <div class="intel-view" id="intelMathView">
+                <div id="mathIndexContainer">
+                  <div class="hint-line">打开任意论文后，自动索引核心公式、算法伪代码与符号定义。</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Tab 2: 笔记与引用 -->
+            <div class="drawer-pane" id="dpane-notes">
+              <div class="drawer-block">
+                <div class="block-head">
+                  <span>阅读笔记</span>
+                  <div style="display:flex;align-items:center;gap:8px">
+                    <span class="save-hint" id="noteSaveHint">自动保存</span>
+                    <button class="btn-text accent" id="exportMdBtn" title="导出为 Markdown（适配 Obsidian / Notion）">导出 .md</button>
+                  </div>
+                </div>
+                <input type="text" id="noteTagsInput" class="mini-input" placeholder="标签（空格分隔，如：必读 架构创新）" />
+                <textarea id="noteTextarea" class="note-area" placeholder="选中原文点「摘录」会自动追加到这里，也可随时手写心得..."></textarea>
+              </div>
+              <div class="drawer-block">
+                <div class="block-head">
+                  <span>国标 GB/T 7714</span>
+                  <button class="btn-text accent" id="copyGbtBtn">复制</button>
+                </div>
+                <pre class="cite-pre" id="citeGbtBox"></pre>
+              </div>
+              <div class="drawer-block">
+                <div class="block-head">
+                  <span>BibTeX</span>
+                  <button class="btn-text accent" id="copyBibBtn">复制</button>
+                </div>
+                <pre class="cite-pre" id="citeBibBox"></pre>
+              </div>
+            </div>
+
+            <!-- Tab 3: 图表速览 + PDF 去断行 -->
+            <div class="drawer-pane" id="dpane-figs">
+              <div class="drawer-block">
+                <div class="block-head"><span>论文图表速览（点击跳转）</span></div>
+                <div class="figs-grid" id="figsGrid"><div class="hint-line">暂无解析到的图表</div></div>
+              </div>
+              <div class="drawer-block">
+                <div class="block-head">
+                  <span>PDF 复制段落去断行</span>
+                  <button class="btn-text accent" id="copyCleanedBtn">复制结果</button>
+                </div>
+                <textarea id="cleanRawInput" class="clean-area" placeholder="把原版 PDF 里复制出的断行英文贴进来，自动合并成整段..."></textarea>
+                <textarea id="cleanOutArea" class="clean-area out" readonly placeholder="清洗后的段落..."></textarea>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+    </div>
+
+    <!-- 划词浮动工具栏 -->
+    <div class="sel-toolbar hidden" id="selToolbar">
+      <button id="selTransBtn">翻译</button>
+      <button id="selExplainBtn">AI 解释</button>
+      <button id="selNoteBtn">摘录笔记</button>
+    </div>
+
+    <!-- 划词翻译/引用浮窗 -->
+    <div class="popover-card hidden" id="quickPopover">
+      <div class="pop-head">
+        <span id="popTitle">划词翻译</span>
+        <button class="btn-text" id="popCloseBtn">关闭</button>
+      </div>
+      <div class="pop-body" id="popBody"></div>
+    </div>
+
+    <!-- AI 设置弹窗 -->
+    <div class="modal-backdrop hidden" id="aiModalBackdrop">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3>AI 学术伴读设置（可选）</h3>
+          <button class="btn-text" id="closeAiModalBtn">关闭</button>
+        </div>
+        <p class="modal-desc">不填也能免费使用双语对照翻译与速读高亮。填入 API Key（或开启本地 Ollama）后，可解锁「AI 深度中文精读卡」「全文伴读问答」「划词公式拆解」与「AI 学术精翻」。密钥仅存在本机。</p>
+
+        <div class="preset-row" id="llmPresetRow"></div>
+
+        <div class="form-field">
+          <label>接口地址 (Base URL)</label>
+          <input type="text" id="cfgBaseUrl" class="mini-input" />
+        </div>
+        <div class="form-field">
+          <label>模型名称 (Model)</label>
+          <input type="text" id="cfgModel" class="mini-input" />
+        </div>
+        <div class="form-field">
+          <label>API Key（Ollama 本地模型可留空）</label>
+          <input type="password" id="cfgApiKey" class="mini-input" placeholder="sk-..." />
+        </div>
+        <label class="check-line">
+          <input type="checkbox" id="cfgUseLlmTrans" />
+          <span>翻译论文正文时优先使用 AI 学术精翻（不勾选则用免费极速翻译）</span>
+        </label>
+
+        <div class="modal-actions">
+          <button class="btn-ghost" id="clearAiKeyBtn">清空 Key</button>
+          <button class="btn-primary" id="saveAiCfgBtn">保存设置</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Aa 阅读排版与护眼设置浮窗 -->
+    <div class="aa-popover hidden" id="aaPopover">
+      <div class="aa-section">
+        <div class="aa-label">护眼配色（低眩光 AAA 对比度）</div>
+        <div class="theme-swatches" id="themeSwatches">
+          <button class="swatch-btn" data-th="paper"><span class="sw-dot" style="background:#FAF8F4;border-color:#C9C2B6"></span>暖纸白</button>
+          <button class="swatch-btn" data-th="sepia"><span class="sw-dot" style="background:#F4ECD8;border-color:#C8B99B"></span>羊皮纸</button>
+          <button class="swatch-btn" data-th="sage"><span class="sw-dot" style="background:#ECF2EC;border-color:#AEC7AE"></span>豆沙绿</button>
+          <button class="swatch-btn" data-th="dark"><span class="sw-dot" style="background:#1B1D20;border-color:#4A4E57"></span>深夜墨</button>
+        </div>
+      </div>
+      <div class="aa-section">
+        <div class="aa-label">字体风格</div>
+        <div class="aa-row" id="fontFaceRow">
+          <button class="aa-pill active" data-face="sans">现代无衬线（苹方）</button>
+          <button class="aa-pill" data-face="serif">书卷衬线（宋体）</button>
+        </div>
+      </div>
+      <div class="aa-section">
+        <div class="aa-label">字号（<span id="aaSizeVal">17px</span>）</div>
+        <div class="aa-row">
+          <button class="aa-pill" id="fontDecBtn">A− 缩小</button>
+          <button class="aa-pill" id="fontResetBtn">默认 17px</button>
+          <button class="aa-pill" id="fontIncBtn">A+ 放大</button>
+        </div>
+      </div>
+      <div class="aa-section">
+        <div class="aa-label">单行字数（护眼行宽）</div>
+        <div class="aa-row" id="measureRow">
+          <button class="aa-pill" data-mw="600">窄 · 32字</button>
+          <button class="aa-pill active" data-mw="680">适中 · 36字</button>
+          <button class="aa-pill" data-mw="780">宽 · 42字</button>
+        </div>
+      </div>
+      <div class="aa-section">
+        <div class="aa-label">辅助阅读开关</div>
+        <div class="aa-toggles-grid">
+          <button class="aa-pill" id="toggleTopicBtn">首句速览 (S)</button>
+          <button class="aa-pill active" id="toggleAnchorsBtn">数据标亮 (D)</button>
+          <button class="aa-pill" id="toggleSkimBtn">4维高亮</button>
+          <button class="aa-pill" id="toggleFocusBtn">聚光灯 (F)</button>
+        </div>
+      </div>
+      <div class="aa-shortcuts">
+        快捷键：<code>T</code> 3分钟速读 · <code>J</code>/<code>K</code> 逐段 · <code>E</code> 展开英文 · <code>B</code> 返回 · <code>⌘B</code> 侧栏 · <code>⌘F</code> 查找
+      </div>
+    </div>
+
+    <!-- 导入菜单浮窗 -->
+    <div class="more-menu hidden" id="importMenu" style="top:54px;right:96px;width:240px">
+      <button class="more-item" id="importFilesBtn">导入单个或多个 PDF</button>
+      <button class="more-item" id="importFolderBtn">导入整个文件夹（自动建分类）</button>
+    </div>
+
+    <!-- 更多菜单浮窗（收纳低频操作，保持主界面清爽） -->
+    <div class="more-menu hidden" id="moreMenu">
+      <div class="more-row">
+        <span>阅读进度</span>
+        <select id="readerStatus" class="mini-select">
+          <option value="todo">待看</option>
+          <option value="reading">在读</option>
+          <option value="done">已读</option>
+        </select>
+      </div>
+      <div class="more-row">
+        <span>所属分类</span>
+        <select id="readerFolderSelect" class="mini-select" style="max-width:130px"></select>
+      </div>
+      <button class="more-item" id="downloadPdfMenuBtn">⬇ 下载 PDF 到本地</button>
+      <button class="more-item" id="translateAllBtn">⚡ 后台翻译全文并缓存</button>
+      <button class="more-item" id="switchEnBtn">切换为「仅看英文原文」</button>
+      <button class="more-item" id="switchPdfBtn">切换为「原版 PDF」</button>
+      <button class="more-item hidden" id="readerFinderBtn">在 Finder 打开缓存位置</button>
+      <a class="more-item hidden" id="readerUrlLink" target="_blank" rel="noopener">打开论文原网页 ↗</a>
+    </div>
+
+    <!-- 跳转后返回原阅读位置浮条 -->
+    <button class="return-pill hidden" id="returnJumpBtn">↩ 返回刚才阅读位置 (B)</button>
+
+    <!-- 文内查找浮条 (⌘F) -->
+    <div class="find-bar hidden" id="findBar">
+      <input type="text" id="findInput" class="mini-input" placeholder="搜当前论文（支持中英文）..." autocomplete="off" />
+      <span class="mono find-count" id="findCount">0/0</span>
+      <button class="btn-ghost tiny" id="findPrevBtn" title="上一个 (Shift+Enter)">↑</button>
+      <button class="btn-ghost tiny" id="findNextBtn" title="下一个 (Enter)">↓</button>
+      <button class="btn-ghost tiny" id="findCloseBtn" title="关闭 (ESC)">✕</button>
+    </div>
+
+    <!-- 应用内高清图片 Lightbox 放大镜 -->
+    <div class="lightbox-backdrop hidden" id="lightboxBackdrop">
+      <div class="lightbox-top">
+        <span class="lightbox-cap" id="lightboxCap"></span>
+        <div class="lightbox-ctrls">
+          <button class="lb-btn" id="lbPrevBtn" title="上一张 (←)">← 上一张</button>
+          <button class="lb-btn" id="lbNextBtn" title="下一张 (→)">下一张 →</button>
+          <button class="lb-btn" id="lbZoomOut">−</button>
+          <span class="mono lb-zoom-val" id="lbZoomVal">100%</span>
+          <button class="lb-btn" id="lbZoomIn">+</button>
+          <button class="lb-btn" id="lbCloseBtn">关闭 (ESC)</button>
+        </div>
+      </div>
+      <div class="lightbox-stage" id="lightboxStage">
+        <img id="lightboxImg" alt="Figure preview" />
+      </div>
+    </div>
+
+    <!-- 拖拽遮罩 & Toast -->
+    <div class="drop-overlay hidden" id="dropOverlay">
+      <div class="drop-card">松开鼠标，立即导入并双语阅读该 PDF</div>
+    </div>
+    <div class="toast hidden" id="toast"></div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+# macOS & Python
+.DS_Store
+__pycache__/
+*.py[cod]
+*.tmp
+.pytest_cache/
+
+# Local user data, cached PDFs, SQLite translation cache & API keys (NEVER commit)
+library/
+*.sqlite3
+*.pdf
+*.pid
+*.log
+ai_config.json

@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# 纸阅 PaperBox 启动脚本
+set -euo pipefail
+
+APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+PORT="${PAPERBOX_PORT:-4830}"
+PID_FILE="$APP_DIR/library/paperbox.pid"
+LOG_FILE="$APP_DIR/library/paperbox.log"
+URL="http://127.0.0.1:${PORT}"
+
+mkdir -p "$APP_DIR/library/pdfs"
+
+is_running() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+start_server() {
+  if is_running; then
+    echo "纸阅已在运行 (PID $(cat "$PID_FILE"))：$URL"
+    return 0
+  fi
+  nohup /usr/bin/python3 "$APP_DIR/server.py" --host 127.0.0.1 --port "$PORT" >"$LOG_FILE" 2>&1 &
+  local pid=$!
+  echo "$pid" >"$PID_FILE"
+  for _ in {1..30}; do
+    if /usr/bin/python3 -c "import urllib.request; op=urllib.request.build_opener(urllib.request.ProxyHandler({})); op.open('${URL}/api/health', timeout=1)" >/dev/null 2>&1; then
+      echo "纸阅已启动 (PID $pid)：$URL"
+      return 0
+    fi
+    sleep 0.15
+  done
+  echo "纸阅启动失败，请查看 $LOG_FILE" >&2
+  exit 1
+}
+
+stop_server() {
+  if is_running; then
+    local pid
+    pid="$(cat "$PID_FILE")"
+    kill "$pid" 2>/dev/null || true
+    rm -f "$PID_FILE"
+    echo "纸阅已停止 (PID $pid)"
+  else
+    rm -f "$PID_FILE"
+    echo "纸阅当前未运行"
+  fi
+}
+
+case "${1:-open}" in
+  start) start_server ;;
+  open)
+    start_server
+    open "$URL"
+    ;;
+  stop) stop_server ;;
+  status)
+    if is_running; then
+      echo "纸阅运行中 (PID $(cat "$PID_FILE"))：$URL"
+    else
+      echo "纸阅未运行"
+      exit 1
+    fi
+    ;;
+  *)
+    echo "用法: ./paperbox [open|start|stop|status]"
+    exit 1
+    ;;
+esac
