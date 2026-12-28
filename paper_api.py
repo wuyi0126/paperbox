@@ -20,9 +20,25 @@ ARXIV_NS = {
 }
 
 
+def _urlopen_resilient(req: urllib.request.Request, timeout: int = 18):
+    """Try system/env proxy first; if proxy refuses connection (e.g. closed local proxy), auto-fallback to direct."""
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except (urllib.error.URLError, ConnectionRefusedError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        # Only bypass proxy if a proxy is actually configured and connection was refused/failed
+        if urllib.request.getproxies():
+            try:
+                direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                return direct.open(req, timeout=timeout)
+            except Exception:
+                pass
+        raise exc
+
+
 def _http_get(url: str, timeout: int = 18) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen_resilient(req, timeout=timeout) as resp:
         return resp.read()
 
 
@@ -339,7 +355,7 @@ def download_pdf(pdf_url: str, dest: Path, timeout: int = 35) -> dict[str, Any]:
             "Accept": "application/pdf,*/*",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen_resilient(req, timeout=timeout) as resp:
         data = resp.read()
 
     if not data.startswith(b"%PDF"):
@@ -588,7 +604,7 @@ def inspect_github_repo(repo_url: str) -> dict[str, Any]:
         headers={"User-Agent": "PaperBox/2.0", "Accept": "application/vnd.github+json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with _urlopen_resilient(req, timeout=12) as resp:
             d = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         if e.code == 404:

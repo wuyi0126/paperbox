@@ -32,6 +32,7 @@ if str(APP_ROOT) not in sys.path:
 from ai_engine import AIEngine
 from paper_api import (
     _make_paper_id,
+    _urlopen_resilient,
     clean_pdf_paste,
     download_pdf,
     fetch_citation_lineage,
@@ -467,9 +468,11 @@ def make_handler(lib: PaperLibrary, ai: AIEngine, doc_dir: Path = DOC_DIR):
                     return
                 try:
                     req = urllib.request.Request(img_url, headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(req, timeout=15) as resp:
+                    with _urlopen_resilient(req, timeout=15) as resp:
                         data = resp.read()
-                        ctype = resp.headers.get("Content-Type") or "image/png"
+                        ctype = resp.headers.get("Content-Type") or ("image/svg+xml" if img_url.lower().endswith(".svg") else "image/png")
+                    if img_url.lower().endswith(".svg") and "svg" not in ctype.lower():
+                        ctype = "image/svg+xml"
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", ctype)
                     self.send_header("Content-Length", str(len(data)))

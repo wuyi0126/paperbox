@@ -846,7 +846,7 @@ class _ArxivHTMLParser(HTMLParser):
             if k.startswith("on"):
                 continue
             val = v or ""
-            if tag == "img" and k == "src":
+            if (tag == "img" and k == "src") or (tag in ("object", "embed") and k in ("data", "src")):
                 abs_u = self._resolve_url(val)
                 val = f"/api/proxy_img?url={urllib.parse.quote(abs_u, safe='')}"
             elif tag == "a" and k == "href":
@@ -1039,7 +1039,10 @@ class _ArxivHTMLParser(HTMLParser):
             caption_html = cap_m.group(1).strip() if cap_m else ""
             caption_text = _strip_tags(caption_html) if caption_html else _strip_tags(raw_html)[:260]
             imgs = re.findall(r'<img[^>]+src="([^"]+)"', raw_html, re.IGNORECASE)
-            img_url = imgs[0] if imgs else ""
+            obj_imgs = re.findall(r'<object[^>]+data="([^"]+)"', raw_html, re.IGNORECASE)
+            emb_imgs = re.findall(r'<embed[^>]+src="([^"]+)"', raw_html, re.IGNORECASE)
+            all_imgs = list(dict.fromkeys(imgs + obj_imgs + emb_imgs))
+            img_url = all_imgs[0] if all_imgs else ""
             svg_m = re.search(r"<svg[\s\S]*?</svg>", raw_html, re.IGNORECASE)
             svg_html = svg_m.group(0) if svg_m and not img_url else ""
             has_table = "<table" in raw_html.lower()
@@ -1056,6 +1059,7 @@ class _ArxivHTMLParser(HTMLParser):
                 "section_id": self._cur_section_id,
                 "type": "figure",
                 "img_url": img_url,
+                "img_urls": all_imgs if len(all_imgs) > 1 else [],
                 "table_html": table_html or svg_html,
                 "caption_html": caption_html,
                 "html": caption_html or raw_html,
@@ -1966,7 +1970,7 @@ def build_paper_doc(paper: dict[str, Any], pdf_path: Path | None, cache_dir: Pat
     if cache_file.exists():
         try:
             cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            if cached.get("blocks") and cached.get("schema_v", 0) >= 7:
+            if cached.get("blocks") and cached.get("schema_v", 0) >= 8:
                 return cached
         except Exception:
             pass
@@ -2035,7 +2039,7 @@ def build_paper_doc(paper: dict[str, Any], pdf_path: Path | None, cache_dir: Pat
         if tag in highlights and len(highlights[tag]) < 3:
             highlights[tag].append({"block_id": b["id"], "text": b["text"][:260]})
     doc["skim_highlights"] = highlights
-    doc["schema_v"] = 7
+    doc["schema_v"] = 8
 
     # Cache rich parsed documents (skip caching abstract_only if pdf might arrive later)
     if doc["mode"] != "abstract_only":

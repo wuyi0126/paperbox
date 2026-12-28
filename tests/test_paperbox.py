@@ -20,6 +20,7 @@ if str(APP_ROOT) not in sys.path:
 from ai_engine import AIEngine, _is_translation_failed, shield_html, unshield_html
 from paper_api import clean_pdf_paste, format_citations, parse_bibtex_entries, unified_search
 from reader_engine import (
+    _ArxivHTMLParser,
     _xy_sort_pdf_lines,
     build_compare_matrix,
     detect_skim_tag,
@@ -150,6 +151,21 @@ class TestPaperBoxCore(unittest.TestCase):
         self.assertEqual(len(matrix["columns"]), 2)
         self.assertIn("mmlu", matrix["shared_benchmarks"])
         self.assertIn("| **评测基准** |", matrix["markdown"])
+
+    def test_05b_arxiv_svg_object_figures(self) -> None:
+        html_doc = '''
+        <article class="ltx_document">
+          <figure id="S1.F1" class="ltx_figure">
+            <object type="image/svg+xml" data="2611.11558v1/fig1.svg" width="476" height="263"></object>
+            <figcaption class="ltx_caption">Figure 1: Method overview.</figcaption>
+          </figure>
+        </article>
+        '''
+        parser = _ArxivHTMLParser("https://arxiv.org/html/2611.11558")
+        parser.feed(html_doc)
+        self.assertEqual(len(parser.figures), 1)
+        self.assertIn("/api/proxy_img?url=", parser.figures[0]["img_url"])
+        self.assertIn("fig1.svg", parser.figures[0]["img_url"])
 
 
 class TestPaperBoxHTTP(unittest.TestCase):

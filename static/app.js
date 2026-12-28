@@ -1435,9 +1435,13 @@
       if (b.type === "figure") {
         const zh = state.translations[b.id] || "";
         const needTrans = !!b.text;
+        const figImgs = (b.img_urls && b.img_urls.length) ? b.img_urls : (b.img_url ? [b.img_url] : []);
+        const imgsHtml = figImgs
+          .map((u) => `<img class="zoomable-img" src="${esc(u)}" data-cap="${esc(b.text || "")}" loading="lazy" title="点击放大查看" />`)
+          .join("");
         blocksParts.push(`
           <div class="doc-block fig-block" id="blk-${b.id}" data-bid="${b.id}" data-trans="${needTrans ? "1" : "0"}">
-            ${b.img_url ? `<img class="zoomable-img" src="${esc(b.img_url)}" data-cap="${esc(b.text || "")}" loading="lazy" title="点击放大查看" />` : ""}
+            ${imgsHtml}
             ${b.table_html ? `<div class="fig-table-wrap">${b.table_html}</div>` : ""}
             ${needTrans ? `<div class="fig-cap-zh ${zh ? "" : "pending"}" id="zh-${b.id}">${zh ? enrichReadingHtml(zh) : "滚动到此处自动翻译图注..."}</div>` : ""}
             ${b.caption_html ? `<div class="fig-cap-en">${b.caption_html}</div>` : b.text ? `<div class="fig-cap-en">${esc(b.text)}</div>` : ""}
